@@ -5,9 +5,9 @@
 #       --run-mode actual --backbone qwen2.5-1.5b-instruct --seed 1234
 #   (backbones: qwen2.5-1.5b-instruct | gemma-4-e4b-it | ministral-3-8b-instruct; seeds 1234 2345 3456)
 #
-# PROVISIONAL until registered (D-031: the task pool, partition parameters and scoring path each get
-# their own decision-register entry before Study 2 reads any TEST row).  Builds on l4_full_study.yaml
-# (same phases, criteria and scoring code) and changes only what Study 2 changes.
+# Registered as D-032 (reviewed by the authors 2026-12-17, before any Study 2 run or TEST read); scope
+# in D-031.  Builds on l4_full_study.yaml (same phases, criteria and scoring code) and changes only what
+# Study 2 changes.
 includes:
   - experiments/l4_full_study.yaml
   - datasets/study2_tasks.yaml

@@ -848,9 +848,9 @@ reported in `docs/l4_full_study_ablations.md`, separately from the run's verdict
 
 ## D-031 — Study 2: scope of the revision study for Results in Engineering
 
-**Status:** `PROVISIONAL` 2026-12-16 (user decisions; recorded before any Study 2 code, run or
-measurement exists). Becomes `RESOLVED` when the full Study 2 design, including the task pool and
-the scoring path, is registered before Study 2 reads any TEST row.
+**Status:** `RESOLVED` 2026-12-17 — its condition is met: the full Study 2 design, including the task
+pool and the scoring path, was registered as D-032 before Study 2 read any TEST row (recorded
+2026-12-16 as `PROVISIONAL`, from user decisions made before any Study 2 code, run or measurement).
 
 **Why.** The reviews of RINENG-D-26-27171 (R1, R3) object that the learned utility never ranked a
 fusion above τu, that the evaluation has one backbone and four eligible tasks, and that
@@ -888,10 +888,12 @@ before use.
 
 ---
 
-## D-032 — Study 2 design as implemented (proposed for registration)
+## D-032 — Study 2 design as implemented (registered)
 
-**Status:** `PROVISIONAL` 2026-12-16 (written with the code, before any Study 2 run or measurement;
-for the authors to review and mark `RESOLVED` before Study 2 reads any TEST row). Config:
+**Status:** `RESOLVED` 2026-12-17 — reviewed by the authors and registered before any Study 2 run
+or TEST read (written with the code 2026-12-16 as `PROVISIONAL`). What remains for the run host
+applies this entry without changing it: the vLLM validation of Gemma 4 and Ministral 3 under the
+noise-referenced rule, GPU peak memory, and the day-one projection with the D-031 fallback. Config:
 `configs/experiments/study2.yaml`. Specs: `specs/rineng_study2/`, `specs/rineng_study2_backbones/`.
 
 **Task pool (C9).** Seeds (12): sum, xsum, qa, qa-B, domain, sentiment, sentiment-B, instr,
@@ -1095,5 +1097,5 @@ gradient; the backbone stays frozen and its fingerprint unchanged; both stop on 
 | D-028 | Phase 4 crash (utility-CV fold split name); run resumed | RESOLVED 2026-10-24 | — |
 | D-029 | revised utility models (small NN / ridge, nested CV, constant features dropped); `amaun_v0` kept | RESOLVED 2026-10-24 | — |
 | D-030 | ablations A1 / A3 / A6 / A7 / A8 / A12 of the finished run, against its measurements | RESOLVED 2026-10-26 | — |
-| D-031 | Study 2 scope for the RINENG revision (3 backbones × 3 seeds, 24 tasks, baselines, federated, speed-up, fallback) | PROVISIONAL 2026-12-16 | Study 2 design registration |
-| D-032 | Study 2 design as implemented: task pool, criteria, amaun_v2, cap-aware rule, gate, CV, streams, baselines, federated, scoring path | PROVISIONAL 2026-12-16 | **registration before any Study 2 TEST read** |
+| D-031 | Study 2 scope for the RINENG revision (3 backbones × 3 seeds, 24 tasks, baselines, federated, speed-up, fallback) | RESOLVED 2026-12-17 (D-032 registered) | — |
+| D-032 | Study 2 design as implemented: task pool, criteria, amaun_v2, cap-aware rule, gate, CV, streams, baselines, federated, scoring path | RESOLVED 2026-12-17 (reviewed by the authors) | — |

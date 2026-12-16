@@ -79,5 +79,13 @@
   2026-12-17): Gemma 4 E4B and Ministral 3 8B pinned and checked on CPU (D-032 "Real backbones");
   Ministral's fixed system prompt, Gemma's `<turn|>` target ending and Ministral's tokenizer fix
   adopted. Open: GPU peak memory on the H100 (`scripts/check_backbone.py --batch-size 16 --seq-len 1024`).
-- [ ] Day-one time projection per backbone; fallback decision (D-031).
-- [ ] Authors review D-032; mark `RESOLVED`.
+- [x] Stream scoring batch chosen (2026-12-17): HF batch 32 for every Phase 6 TEST score, SAPT's
+  included (`evaluation.stream_test_batch_size`; D-032, measured on Qwen2.5-1.5B).
+- [ ] Day-one time projection per backbone; fallback decision (D-031). Rough estimates before it
+  (2026-12-17, Study 2 workload counted from the config, priced with Study 1's measured L4 costs and
+  its actual/projected ratios; Gemma ×2.7 and Ministral ×5.3 Qwen, from model size): one L4 about
+  4 000 GPU-hours (Qwen 420, Gemma 1 130, Ministral 2 220, federated 280), and Gemma and Ministral
+  fit only with Study 1's L4 settings and HF scoring; one H100 about 740 GPU-hours with vLLM and stream
+  scoring at batch 32 (±40 %; 850 at batch 8), about 15 days on two. Seed 1234 (three stream orders) likely exceeds the 96 h per-run budget on Gemma and
+  Ministral, and the registered fallback covers only seeds 2345 and 3456.
+- [x] Authors review D-032; mark `RESOLVED` (2026-12-17).
