@@ -17,7 +17,8 @@ def cap_label(cap: int | None) -> str:
 
 def score_task(options: Mapping[str, Mapping[str, Any]], decisions: Mapping[str, Mapping[str, Any]], *,
                cap: int | None, n_candidates: int, interval: bool, standalone: Mapping[str, float],
-               equivalence: float, forgetting: float, resamples: int) -> dict[str, Any]:
+               equivalence: float, forgetting: float, resamples: int,
+               cost_basis: str = "adapters") -> dict[str, Any]:
     """Items 6-7 for one task under one cap setting, from the measured options.
 
     ``standalone`` maps every seed task to its standalone TEST score (the secondary, run-1
@@ -40,7 +41,7 @@ def score_task(options: Mapping[str, Mapping[str, Any]], decisions: Mapping[str,
                 "oracle": {"option": None}, "policies": {}}
     zs = None if zero_shot is None else zero_shot.new_score
     oracle = criteria.choose_oracle(measures, at_cap=at_cap, equivalence=equivalence, forgetting=forgetting,
-                                    zero_shot=zs)
+                                    zero_shot=zs, cost_basis=cost_basis)
     acceptability = {k: {**criteria.acceptability(m, create, equivalence=equivalence, forgetting=forgetting,
                                                   resamples=resamples, zero_shot=zero_shot),
                          "feasible": criteria.feasible(m, at_cap=at_cap)}
@@ -59,12 +60,21 @@ def score_task(options: Mapping[str, Mapping[str, Any]], decisions: Mapping[str,
             policies[name] = {"chosen": None, "measured": False, "reason": decision.get("reason")}
             continue
         executed = criteria.executed_option(chosen, at_cap=at_cap)
+        if at_cap and decision.get("at_cap_option") and chosen.partition(":")[0] == criteria.CREATE:
+            executed = decision["at_cap_option"]      # C3: a cap-aware policy's own choice at the cap
         if executed not in measures:
             policies[name] = {"chosen": chosen, "executed": executed, "measured": False,
                               "reason": "option not measured"}
             continue
+        # C1 (FR-S1.2): a decision taken after training the temporary adapter pays for it when the
+        # executed option does not keep that adapter (BACKBONE, REUSE).  CREATE and FUSE options
+        # already include it.  Only decisions that say so are charged (Study 1 policies are not).
+        extra = 0.0
+        if decision.get("temp_trained") and executed.partition(":")[0] in (criteria.BACKBONE, "REUSE"):
+            extra = float(create.training_seconds)
         quality = criteria.decision_quality(executed, measures, oracle["option"], equivalence=equivalence,
-                                            forgetting=forgetting, zero_shot=zs)
+                                            forgetting=forgetting, zero_shot=zs, cost_basis=cost_basis,
+                                            extra_training_seconds=extra)
         ci = None
         if separate_key in measures and executed != separate_key:
             ci = criteria.paired_bootstrap_ci(measures[executed].per_example, measures[separate_key].per_example,
@@ -82,7 +92,8 @@ def score_task(options: Mapping[str, Mapping[str, Any]], decisions: Mapping[str,
             "regret_vs_oracle": average[oracle_by_average] - average[executed],
             "fallback": decision.get("fallback"),
         }
-    return {"at_cap": at_cap, "cap": cap, "oracle": oracle, "acceptability": acceptability,
+    out_extra = {"cost_basis": cost_basis} if cost_basis != "adapters" else {}
+    return {**out_extra, "at_cap": at_cap, "cap": cap, "oracle": oracle, "acceptability": acceptability,
             "criteria_scale": "interval: gain retention over zero-shot (D-027)" if zs is not None else "ratio",
             "average_performance": average, "oracle_option": oracle_by_average,
             "oracle_option_note": "run-1 definition (best average performance), secondary",
@@ -124,6 +135,8 @@ def compare_policies(payloads: Mapping[str, Mapping[str, Any]], *, eligible: Seq
                 "mean_quality_shortfall": mean(r["quality_shortfall"] for r in measured),
                 "mean_cost_excess_adapters": mean(r["cost_excess"]["adapters"] for r in measured),
                 "mean_cost_excess_training_seconds": mean(r["cost_excess"]["training_seconds"] for r in measured),
+                **({"mean_cost_excess_bytes": mean(r["cost_excess"]["bytes"] for r in measured)}
+                   if measured and all("bytes" in r["cost_excess"] for r in measured) else {}),
                 "mean_forgetting": mean(r["forgetting"] for r in measured),
                 "max_forgetting": max((r["forgetting"] for r in measured), default=None),
                 "mean_average_performance": mean(r["average_performance"] for r in measured),

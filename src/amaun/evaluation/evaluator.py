@@ -19,7 +19,7 @@ from amaun.data.registry import TaskSpec
 from amaun.data.splits import Example, SplitAccessGuard, SplitName
 from amaun.errors import EvaluationError, SplitAccessViolation
 from amaun.evaluation.task_metrics import compute_with_examples
-from amaun.models.generation import GenerationConfig
+from amaun.models.generation import GenerationConfig, eos_kwarg
 from amaun.utils.logging import get_logger
 
 log = get_logger("evaluation.evaluator")
@@ -172,7 +172,7 @@ class Evaluator:
         encoded = [encode_prompt(tokenizer, e.prompt, max_input_tokens=task.max_input_tokens,
                                  truncation=task.prompt_truncation) for e in examples]
         kwargs = self.generation.to_kwargs(pad_token_id=pad_id,
-                                           eos_token_id=getattr(tokenizer, "eos_token_id", None))
+                                           eos_token_id=eos_kwarg(tokenizer, getattr(self.backbone, "model", None)))
         kwargs["max_new_tokens"] = min(kwargs["max_new_tokens"], task.max_target_tokens)
         order = sorted(range(len(encoded)), key=lambda i: (len(encoded[i]), i))
         predictions: list[str | None] = [None] * len(encoded)
@@ -202,7 +202,7 @@ class Evaluator:
         encoded = {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
         kwargs = self.generation.to_kwargs(
             pad_token_id=getattr(tokenizer, "pad_token_id", None),
-            eos_token_id=getattr(tokenizer, "eos_token_id", None),
+            eos_token_id=eos_kwarg(tokenizer, getattr(self.backbone, "model", None)),
         )
         kwargs["max_new_tokens"] = min(kwargs["max_new_tokens"], task.max_target_tokens)
         output = model.generate(**encoded, **kwargs)

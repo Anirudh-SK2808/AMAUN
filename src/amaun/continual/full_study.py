@@ -79,7 +79,7 @@ from amaun.manager.decision import Thresholds
 from amaun.manager.retrieval import score_candidates
 from amaun.manager.reuse_gate import GateExample, ReuseGate, ReuseGateConfig
 from amaun.manager.targets import SupervisionExample, SupervisionSet, measure_outcome_targets
-from amaun.manager.utility_cv import FitGate, fit_revised, fit_with_cv, revised_specs
+from amaun.manager.utility_cv import FitGate, Holdout, fit_revised, fit_with_cv, revised_specs
 from amaun.manager.utility_network import load_utility_model
 from amaun.models.backbone import assert_fingerprint_unchanged
 from amaun.training.kd import KDConfig
@@ -91,9 +91,12 @@ from amaun.utils.resources import cleanup, memory_snapshot, stability_report
 log = get_logger("continual.full_study")
 
 FULL_POLICIES = ("amaun", "amaun_train_first", "amaun_v0", "probe_rule", "fixed_rule", "always_separate",
-                 "always_merge", "reuse_only", "fuse_only")
-#: Policies that decide with a utility model (D-029: ``amaun_v0`` is the first-fit network).
-UTILITY_POLICIES = ("amaun", "amaun_train_first", "amaun_v0")
+                 "always_merge", "reuse_only", "fuse_only", "amaun_v2")
+#: Policies that decide with a utility model (D-029: ``amaun_v0`` is the first-fit network;
+#: D-031: ``amaun_v2`` is the Study 2 order, C1/C3).
+UTILITY_POLICIES = ("amaun", "amaun_train_first", "amaun_v0", "amaun_v2")
+#: Policies whose REUSE comes from the pre-training gate.
+GATE_POLICIES = ("amaun", "amaun_v0", "amaun_v2")
 PHASES = ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7")
 
 
@@ -123,7 +126,7 @@ class FullStudyConfig:
     eligibility_examples: dict[str, int]
     test_examples: dict[str, int]
     probe_examples: int
-    fuse_top_k: int
+    fuse_top_k: int | None          # None (Study 2, FR-SD.3): FUSE into every candidate
     policies: list[str]
     caps: list[int | None]
     fit_gate: FitGate
@@ -136,6 +139,12 @@ class FullStudyConfig:
     eligibility_threshold: float
     bootstrap_resamples: int
     utility_models: dict[str, Any] | None = None
+    # ---- Study 2 switches (D-031); absent = Study 1 behaviour --------------------------------
+    cost_basis: str = "adapters"                                  # C2
+    sensitivity: list[tuple[float, float]] = field(default_factory=list)   # C2: (eq, forgetting)
+    require_byte_saving: bool = False                             # C2: Phase 2 eligibility
+    utility_cv: dict[str, Any] = field(default_factory=dict)      # C5: holdout, nested_selection
+    reuse_gate_draws: int = 0                                     # C4: K independent SUPPORT draws
 
     @classmethod
     def from_config(cls, cfg: ResolvedConfig, *, lora_learning_rate: float) -> "FullStudyConfig":
@@ -169,7 +178,7 @@ class FullStudyConfig:
             eligibility_examples={str(k): int(v) for k, v in section["eligibility_examples"].items()},
             test_examples={str(k): int(v) for k, v in section["test_examples"].items()},
             probe_examples=int(section["probe_examples"]),
-            fuse_top_k=int(section["fuse_top_k"]),
+            fuse_top_k=None if section["fuse_top_k"] is None else int(section["fuse_top_k"]),
             policies=policies,
             caps=[None if c is None else int(c) for c in section["caps"]],
             fit_gate=FitGate.from_config(section["utility_fit_gate"]),
@@ -182,6 +191,11 @@ class FullStudyConfig:
             eligibility_threshold=float(rules.get("eligibility", criteria.ELIGIBILITY)),
             bootstrap_resamples=int(rules.get("bootstrap_resamples", 1000)),
             utility_models=dict(section["utility_models"]) if section.get("utility_models") else None,
+            cost_basis=str(rules.get("cost_basis", "adapters")),
+            sensitivity=[(float(eq), float(f)) for eq, f in (rules.get("sensitivity") or [])],
+            require_byte_saving=bool((section.get("fusion_selection") or {}).get("require_byte_saving", False)),
+            utility_cv=dict(section.get("utility_cv") or {}),
+            reuse_gate_draws=int(section.get("reuse_gate_draws", 0)),
         )
 
     def variant(self, name: str) -> FusionVariant:
@@ -207,6 +221,22 @@ class _ResumableClock(_Clock):
     @property
     def elapsed(self) -> float:
         return self.elapsed_before + (time.perf_counter() - self.start)
+
+
+def predicted_heads(frozen: "UtilityModel", vectors: Mapping[str, FeatureVector], *,
+                    run_mode: str) -> dict[str, dict[str, float]]:
+    """Per candidate: the scalar utility and every head in measured units (C3)."""
+    ids = sorted(vectors)
+    rows = [frozen.normalizer.transform(vectors[i], run_mode=run_mode) for i in ids]
+    batch = torch.tensor(rows, dtype=torch.float32)
+    model = frozen.model
+    model.eval()
+    with torch.no_grad():
+        utility = model.utility(batch)
+        raw = model.predict_outcomes_raw(batch)
+    return {cid: {"utility": float(utility[i]),
+                  **{head: float(raw[i, j]) for j, head in enumerate(model.heads)}}
+            for i, cid in enumerate(ids)}
 
 
 def _safe(label: str) -> str:
@@ -247,6 +277,27 @@ class FullStudy(DecisionStudy):
         if self.bertscorer is not None:
             for evaluator in (self.final_evaluator, self.check_evaluator):
                 evaluator.scorers["bertscore_f1"] = self.bertscorer
+
+        #: C6 (D-031): generation through a vLLM server, only once validated against this path.
+        self.vllm = None
+        #: D-032: the sequential stream's TEST scores stay on HF, since SAPT (compared there) has no vLLM path.
+        self.stream_test_engine = str(cfg.get("evaluation.stream_test_backend", "hf"))
+        if self.stream_test_engine not in ("hf", "vllm"):
+            raise PreconditionError(f"evaluation.stream_test_backend must be hf or vllm, not {self.stream_test_engine!r}")
+        if str(cfg.get("evaluation.backend", "hf")) == "vllm":
+            from amaun.evaluation.vllm_backend import VLLMClient, VLLMConfig, VLLMEvaluator
+
+            client = VLLMClient(VLLMConfig.from_config(cfg.get("evaluation.vllm")),
+                                target_modules=self.runner.lora_spec.target_modules,
+                                base_model=str(cfg.backbone.model_id))
+            if not client.health():
+                raise PreconditionError(f"evaluation.backend=vllm but no healthy server at {client.config.base_url}")
+            generation = self.final_evaluator.generation
+            if generation.do_sample or generation.num_beams != 1:
+                raise PreconditionError("the vLLM scoring path is greedy only (do_sample false, num_beams 1)")
+            self.vllm = VLLMEvaluator(backbone, client, max_new_tokens=generation.max_new_tokens,
+                                      repetition_penalty=generation.repetition_penalty,
+                                      scorers=self.final_evaluator.scorers)
 
         if self.ckpt.resumed:
             self.repository = AdapterRepository.load(
@@ -295,14 +346,23 @@ class FullStudy(DecisionStudy):
             return table[task.duplicate_of]
         raise PreconditionError(f"full_study.{kind}_examples has no entry for task '{task_id}'")
 
+    def _engine(self, engine: str | None) -> str:
+        """The path that scores one measurement: HF unless the vLLM backend is on (C6), where
+        ``engine="hf"`` keeps it on HF (the stream's TEST scores, D-032)."""
+        if engine not in (None, "hf", "vllm"):
+            raise ValueError(f"engine must be hf or vllm, not {engine!r}")
+        return "hf" if self.vllm is None else (engine or "vllm")
+
     def _measure(self, delta: AdapterDelta | None, task_id: str, *, split: SplitName, n: int,
-                 label: str) -> dict[str, Any]:
+                 label: str, engine: str | None = None) -> dict[str, Any]:
         """Generate and score ``n`` examples of ``split`` with ``delta`` installed (None = backbone).
 
-        Cached by (adapter content, task, split, n) in the checkpoint: a frozen adapter's greedy
-        output cannot change, so every reuse of a measurement is exact (R1, R3).
+        Cached by (adapter content, task, split, n, engine) in the checkpoint: a frozen adapter's
+        greedy output cannot change, so every reuse of a measurement is exact (R1, R3).  A vLLM score
+        is never served where an HF one was asked for (D-032), so the engine is part of the key.
         """
-        key = f"{self._delta_key(delta)}|{task_id}|{split.value}|{n}"
+        engine = self._engine(engine)
+        key = f"{self._delta_key(delta)}|{task_id}|{split.value}|{n}" + ("|vllm" if engine == "vllm" else "")
         cache = self.ckpt.cache("evaluations")
         if key in cache:
             return cache[key]
@@ -310,11 +370,12 @@ class FullStudy(DecisionStudy):
         guard = {SplitName.TEST: evaluator_guard, SplitName.SUPPORT: manager_guard}.get(
             split, utility_guard)(self.splits[task_id])
         self.monitor.record(f"eval:{label}:before")
-        result = self._evaluate(delta, task, guard, split=split, n=n)
+        result = self._evaluate(delta, task, guard, split=split, n=n, engine=engine)
         self.monitor.record(f"eval:{label}:after")
         primary = task.primary_score
         record = {
             "task_id": task_id, "adapter_id": result.adapter_id, "split": split.value, "label": label,
+            "engine": engine,
             "primary_score": result.primary_score, "primary_score_name": result.primary_score_name,
             "metrics": result.metrics, "mean_token_loss": result.mean_token_loss,
             "n_examples": result.n_examples, "wall_seconds": result.wall_seconds,
@@ -329,8 +390,11 @@ class FullStudy(DecisionStudy):
         return record
 
     def _evaluate(self, delta: AdapterDelta | None, task: TaskSpec, guard: Any, *, split: SplitName,
-                  n: int) -> Any:
-        """Generate and score with ``delta`` (None = backbone): merged (D-026) or installed as LoRA."""
+                  n: int, engine: str | None = None) -> Any:
+        """Generate and score with ``delta`` (None = backbone): merged (D-026) or installed as LoRA,
+        or through the vLLM server (C6) unless ``engine="hf"``."""
+        if self._engine(engine) == "vllm":
+            return self.vllm.evaluate(task, guard, delta=delta, split=split, max_examples=n)
         with self._eval_model(delta) as model:
             return self.final_evaluator.evaluate(task, guard, model=model,
                                                  adapter_id=None if delta is None else delta.adapter_id,
@@ -779,13 +843,24 @@ class FullStudy(DecisionStudy):
     def _pair(self, variant: FusionVariant, new_id: str, old_id: str, prefix: str, *,
               supervision: bool) -> dict[str, Any]:
         """Fuse ``new`` into ``old`` under ``variant`` and measure it on VALIDATION (labels: D-019)."""
-        new, old = self.repository.retrieve(new_id), self.repository.retrieve(old_id)
+        return self._pair_entries(variant, self.repository.retrieve(new_id), self.repository.retrieve(old_id),
+                                  prefix, supervision=supervision)
+
+    def _pair_entries(self, variant: FusionVariant, new: AdapterEntry, old: AdapterEntry, prefix: str, *,
+                      supervision: bool) -> dict[str, Any]:
+        """:meth:`_pair` for any two entries.  An already-fused host (Study 2, FR-SD.2) serves several
+        tasks: forgetting is the largest relative drop over all of them, each against the host's own
+        score before this merge.  With one served task this is exactly Study 1's measurement."""
+        new_id, old_id = new.adapter_id, old.adapter_id
         t_new, t_old = new.metadata.tasks_served[0], old.metadata.tasks_served[0]
+        old_tasks = list(old.metadata.tasks_served)
         n_new, n_old = self._examples("label", t_new), self._examples("label", t_old)
         start = time.perf_counter()
         out: dict[str, Any] = {"new_adapter": new_id, "new_task": t_new, "old_adapter": old_id, "old_task": t_old,
                                "pair_type": self.pair_type(t_new, t_old), "same_task": t_new == t_old,
                                "variant": variant.name}
+        if len(old_tasks) > 1:
+            out["old_tasks"] = old_tasks
         if supervision:
             contexts = self.runner._build_contexts(t_new, 0, new.delta, candidates=[old])
             vector = self.runner.extractor.extract(contexts[old_id])
@@ -805,6 +880,16 @@ class FullStudy(DecisionStudy):
         post_new, post_old = self._loss(fused, t_new), self._loss(fused, t_old)
         relative_new = criteria.relative_score(f_new["primary_score"], s_new["primary_score"])
         old_drop = criteria.relative_drop(s_old["primary_score"], f_old["primary_score"])
+        drops = {t_old: old_drop}
+        for t in old_tasks[1:]:
+            n_t = self._examples("label", t)
+            pre_t = self._measure(old.delta, t, split=SplitName.VALIDATION, n=n_t, label=f"standalone:val:{old_id}:{t}")
+            post_t = self._measure(fused, t, split=SplitName.VALIDATION, n=n_t,
+                                   label=f"{prefix}:{new_id}-into-{old_id}:old:{t}")
+            drops[t] = criteria.relative_drop(pre_t["primary_score"], post_t["primary_score"])
+        if len(drops) > 1:
+            out["old_drops"] = drops
+            old_drop = max(drops.values())
         forgetting_proxy = max(0.0, _loss_to_score(pre_old, scale=scale) - _loss_to_score(post_old, scale=scale))
         beneficial_proxy = (forgetting_proxy <= 1e-9
                             and _loss_to_score(post_new, scale=scale) >= _loss_to_score(pre_new, scale=scale) - 1e-9)
@@ -855,11 +940,17 @@ class FullStudy(DecisionStudy):
                     self.failures.append({"phase": "P2", "unit": key, "error": f"{type(exc).__name__}: {exc}"})
                     log.exception("fusion grid unit %s failed", key)
                     cleanup(self.backbone.device)
+        ineligible = [v.name for v in self.full.fusion_grid if v.reference]
+        if self.full.require_byte_saving:
+            # C2 (FR-S2.2): a fused adapter must not store more than one rank-r adapter, or a FUSE
+            # can never save bytes over CREATE.
+            limit = max(self.repository.retrieve(a).delta.storage_bytes() for a in self.full.fusion_pair_adapters)
+            ineligible += [name for name, items in rows.items()
+                           if any(r["fusion"]["stored_bytes"] > limit for r in items) and name not in ineligible]
         selection = criteria.select_fusion_config(
             {name: [{"relative_new": r["relative_new"], "old_drop": r["old_drop"]} for r in items]
              for name, items in rows.items()},
-            ineligible=[v.name for v in self.full.fusion_grid if v.reference],
-            forgetting=self.full.forgetting, equivalence=self.full.equivalence)
+            ineligible=ineligible, forgetting=self.full.forgetting, equivalence=self.full.equivalence)
         self.selected = self.full.variant(selection["chosen"])
         payload = {**selection, "rows": rows, "configs": {v.name: v.raw for v in self.full.fusion_grid},
                    "selected_on": "VALIDATION", "run1_reference": self._run1_fusion_reference()}
@@ -922,14 +1013,15 @@ class FullStudy(DecisionStudy):
                                       "family_slices": {k: tuple(v) for k, v in m["features"]["family_slices"].items()}})
             supervision.examples.append(SupervisionExample(
                 candidate_id=m["old_adapter"], task_id=m["new_task"], features=vector, targets=m["targets"],
-                proxy=False, proxy_steps=None, beneficial=m["beneficial"]))
+                proxy=False, proxy_steps=None, beneficial=m["beneficial"], host_task=m["old_task"]))
             gate_examples.append(GateExample(task_id=m["new_task"], candidate_id=m["old_adapter"],
                                              features=m["gate_features"], gap=m["reuse_gap_measured"]))
         supervision.n_pairs_considered = supervision.n_pairs_evaluated = len(measurements)
 
         cv = fit_with_cv(self.cfg, supervision, gate=self.full.fit_gate)
         revised = (fit_revised(self.cfg, supervision, gate=self.full.fit_gate,
-                               specs=revised_specs(self.full.utility_models))
+                               specs=revised_specs(self.full.utility_models), holdout=self.holdout(),
+                               nested_selection=bool(self.full.utility_cv.get("nested_selection", False)))
                    if self.full.utility_models else None)
         paths = self.tracker.paths.utility_network
         # With D-029 the first-fit network lives in v0/ and the selected revision at the top level.
@@ -976,6 +1068,12 @@ class FullStudy(DecisionStudy):
                        "fixed_rule_threshold": fixed.get("threshold"), "reuse_gate_trained": gate.trained}
         return summary
 
+    def holdout(self) -> Holdout:
+        """C5: the configured CV holdout; task groups join a task with its same-task duplicates."""
+        mode = str(self.full.utility_cv.get("holdout", "new_task"))
+        groups = {t: self._root(t) for t in self.tasks} if mode == "both_roles" else None
+        return Holdout(mode=mode, groups=groups)
+
     def _save_model(self, directory: Path, model: Any, normalizer: FeatureNormalizer, thresholds: Thresholds) -> None:
         model.save(directory / "utility_network.pt", run_mode=self.cfg.run_mode.value,
                    feature_names=list(normalizer.feature_names))
@@ -1005,7 +1103,7 @@ class FullStudy(DecisionStudy):
     @staticmethod
     def _family(policy: str) -> str:
         """Which frozen utility model a policy decides with."""
-        return "amaun_v0" if policy == "amaun_v0" else "amaun"
+        return "amaun_v0" if policy == "amaun_v0" else "amaun"   # amaun_v2 uses the selected model
 
     def probes(self, task_id: str, candidates: Sequence[AdapterEntry]) -> dict[str, Any]:
         """SUPPORT probes: loss (gate features) and measured score for the backbone and candidates."""
@@ -1024,6 +1122,29 @@ class FullStudy(DecisionStudy):
                   for e in candidates}
         return {"backbone": backbone, "candidates": scores, "gate_features": gate_features}
 
+    def temp_probe(self, task_id: str, temp_delta: AdapterDelta) -> dict[str, Any]:
+        """C1: the temporary adapter's SUPPORT probe score (same examples as the other probes)."""
+        n = self.full.probe_examples
+        return {"score": self._measure(temp_delta, task_id, split=SplitName.SUPPORT, n=n,
+                                       label=f"probe:{task_id}:temp")["primary_score"]}
+
+    def cap_aware(self, *, task_id: str, backbone: Mapping[str, float], temp: Mapping[str, float],
+                  vectors: Mapping[str, FeatureVector], pair_prediction: Any = None) -> dict[str, Any] | None:
+        """C3: amaun_v2's choice at the cap from the frozen utility model's heads (FR-S3.1).
+
+        ``pair_prediction`` (streams only) is the best stored pair ``(keep, merged, r_hat, f_hat)``;
+        Phase 5 has no COMPRESS option measured, so it passes None.
+        """
+        frozen = self.models.get("amaun")
+        if frozen is None or not vectors:
+            return None
+        heads = predicted_heads(frozen, vectors, run_mode=self.cfg.run_mode.value)
+        host = max(heads, key=lambda c: (heads[c]["utility"], c))
+        return criteria.cap_aware_choice(
+            backbone_score=backbone["score"], temp_score=temp["score"],
+            best_host=(host, heads[host]["primary_score"], heads[host]["forgetting"]),
+            best_pair=pair_prediction)
+
     def decide(self, *, task_id: str, task_index: int, temp_delta: AdapterDelta,
                candidates: Sequence[AdapterEntry], policies: Sequence[str], log_as: str) -> dict[str, Any]:
         """Every requested policy's choice for one arrival.  Reads SUPPORT only (no TEST)."""
@@ -1033,8 +1154,9 @@ class FullStudy(DecisionStudy):
         probes = self.probes(task_id, candidates)
         backbone, cand = probes["backbone"], probes["candidates"]
         gate = None
-        if self.reuse_gate is not None and any(p in policies for p in ("amaun", "amaun_v0")):
+        if self.reuse_gate is not None and any(p in policies for p in GATE_POLICIES):
             gate = self.reuse_gate.decide(probes["gate_features"], run_mode=self.cfg.run_mode.value)
+        temp_probe = self.temp_probe(task_id, temp_delta) if "amaun_v2" in policies else None
         vectors: dict[str, FeatureVector] = {}
         if any(p in policies for p in (*UTILITY_POLICIES, "fixed_rule", "always_merge")):
             contexts = self.runner._build_contexts(task_id, task_index, temp_delta, candidates=list(candidates))
@@ -1060,11 +1182,23 @@ class FullStudy(DecisionStudy):
                 if frozen is None:
                     decisions[policy] = {**rule, "fallback": "probe_rule (utility network not fitted)"}
                     continue
-                if policy in ("amaun", "amaun_v0"):
+                if policy in GATE_POLICIES:
                     reuse = gate.adapter_id if gate is not None and gate.fired else None
                 else:   # D-020: REUSE from the post-training evidence
                     best = max(scores, key=lambda c: (scores[c], c))
                     reuse = best if scores[best] >= frozen.thresholds.tau_reuse and prescreen.get(best) else None
+                if policy == "amaun_v2":
+                    decision = criteria.amaun_v2_order(
+                        reuse_choice=reuse, backbone=backbone, temp=temp_probe, utilities=scores,
+                        tau_u=frozen.thresholds.tau_u, equivalence=self.full.equivalence)
+                    if decision["option"] == criteria.CREATE:
+                        capped = self.cap_aware(task_id=task_id, backbone=backbone, temp=temp_probe,
+                                                vectors=vectors)
+                        if capped is not None:
+                            decision["at_cap_option"] = capped["option"]
+                            decision["at_cap"] = capped
+                    decisions[policy] = decision
+                    continue
                 decisions[policy] = criteria.amaun_order(
                     reuse_choice=reuse, backbone=backbone, candidates=cand, utilities=scores,
                     tau_u=frozen.thresholds.tau_u, equivalence=self.full.equivalence)
@@ -1103,7 +1237,8 @@ class FullStudy(DecisionStudy):
             self.tracker.log_decision(task_id=task_id, task_index=task_index, strategy=policy, study=log_as,
                                       option=decision.get("option"), reason=decision.get("reason"),
                                       fallback=decision.get("fallback"))
-        return {"decisions": decisions, "probes": {"backbone": backbone, "candidates": cand},
+        return {"decisions": decisions, "probes": {"backbone": backbone, "candidates": cand,
+                                                   **({"temp": temp_probe} if temp_probe else {})},
                 "gate": gate.as_dict() if gate is not None else None, "utilities": utilities,
                 "prescreen": prescreen,
                 "features": {cid: {"values": v.as_dict(), "missing": list(v.missing)} for cid, v in vectors.items()}}
@@ -1161,7 +1296,7 @@ class FullStudy(DecisionStudy):
 
         # 3. TEST: the measured option set.
         probes = decided["probes"]
-        top = criteria.top_k_by_loss_gain(probes["candidates"], probes["backbone"]["loss"], self.full.fuse_top_k)
+        top = criteria.top_k_by_loss_gain(probes["candidates"], probes["backbone"]["loss"], self.fuse_k(len(candidates)))
         chosen_fuse = sorted({d["option"].partition(":")[2] for d in decisions.values()
                               if d.get("option") and d["option"].startswith("FUSE:")})
         fuse_set = list(dict.fromkeys(top + chosen_fuse))
@@ -1185,6 +1320,10 @@ class FullStudy(DecisionStudy):
 
         tables = {self._cap_label(cap): self._score_task(task_id, decisions, options, candidates, cap)
                   for cap in self.full.caps}
+        # C2 (FR-S2.3): the same decisions re-scored under each secondary margin pair.
+        sensitivity = {f"{self._cap_label(cap)}|eq={eq}|forgetting={fg}": self._score_task(
+            task_id, decisions, options, candidates, cap, equivalence=eq, forgetting=fg)
+            for eq, fg in self.full.sensitivity for cap in self.full.caps}
         payload = {
             "task_id": task_id, "kind": spec.kind, "related_to": spec.related_to,
             "temporary_adapter": {k: v for k, v in temp["record"].items() if k != "loss_trajectory"},
@@ -1195,6 +1334,8 @@ class FullStudy(DecisionStudy):
                                   "not_measured": unmeasured, "no_policy_chose_an_unmeasured_option": True},
             "options": options,
             "policy_outcomes": tables,
+            **({"policy_outcomes_sensitivity": sensitivity} if sensitivity else {}),
+            **self.phase5_extras(task_id, decided, options, candidates),
         }
         self._write(f"evaluation_{task_id}.json", payload)
         return {"eligibility": eligibility["status"], "decisions": {p: d.get("option") for p, d in decisions.items()},
@@ -1204,6 +1345,15 @@ class FullStudy(DecisionStudy):
                                                    "cost_excess", "forgetting", "acceptable")}
                                               for p, r in t["policies"].items()}}
                            for cap, t in tables.items()}}
+
+    def fuse_k(self, n_candidates: int) -> int:
+        """How many FUSE options Phase 5 measures (by probe-loss gain, plus every policy's choice)."""
+        return n_candidates if self.full.fuse_top_k is None else self.full.fuse_top_k
+
+    def phase5_extras(self, task_id: str, decided: Mapping[str, Any], options: Mapping[str, Any],
+                      candidates: Sequence[AdapterEntry]) -> dict[str, Any]:
+        """Extra per-task Phase 5 results (Study 2 adds the reuse-gate draws); none in Study 1."""
+        return {}
 
     @staticmethod
     def _cap_label(cap: int | None) -> str:
@@ -1258,7 +1408,8 @@ class FullStudy(DecisionStudy):
 
     def _score_task(self, task_id: str, decisions: Mapping[str, Mapping[str, Any]],
                     options: Mapping[str, Mapping[str, Any]], candidates: Sequence[AdapterEntry],
-                    cap: int | None) -> dict[str, Any]:
+                    cap: int | None, *, equivalence: float | None = None,
+                    forgetting: float | None = None) -> dict[str, Any]:
         """Items 6-7 for one task under one cap setting (:func:`study_scoring.score_task`)."""
         standalone = {t: self._measure(e.delta, t, split=SplitName.TEST, n=self._examples("test", t),
                                        label=f"standalone:test:{e.adapter_id}")["primary_score"]
@@ -1266,8 +1417,9 @@ class FullStudy(DecisionStudy):
         return study_scoring.score_task(
             options, decisions, cap=cap, n_candidates=len(candidates),
             interval=self.tasks[task_id].primary_score in criteria.INTERVAL_SCALE_METRICS, standalone=standalone,
-            equivalence=self.full.equivalence, forgetting=self.full.forgetting,
-            resamples=self.full.bootstrap_resamples)
+            equivalence=equivalence if equivalence is not None else self.full.equivalence,
+            forgetting=forgetting if forgetting is not None else self.full.forgetting,
+            resamples=self.full.bootstrap_resamples, cost_basis=self.full.cost_basis)
 
     def phase5_evaluation(self) -> dict[str, Any]:
         results = {}
@@ -1362,6 +1514,9 @@ class FullStudy(DecisionStudy):
             "run_mode": self.cfg.run_mode.value, "is_reportable": self.cfg.run_mode.is_reportable,
             "experiment_id": self.cfg.experiment_id, "seed": self.cfg.seed, "config_hash": self.cfg.config_hash,
             "backbone": self.cfg.backbone.model_id, "time_budget_hours": self.study.time_budget_hours,
+            **({"backbone_name": self.cfg.backbone.name,
+                "adapted_modules": getattr(self.peft_model, "_amaun_adapted_modules", None)}
+               if self.cfg.backbone.name else {}),
             "assignments": {"initial_adapters": [a.__dict__ for a in self.study.initial_adapters],
                             "evaluation_tasks": [t.__dict__ for t in self.study.evaluation_tasks]},
         }

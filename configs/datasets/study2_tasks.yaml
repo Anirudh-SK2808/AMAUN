@@ -1,0 +1,291 @@
+# Study 2 task pool (D-031, C9) -- included only by configs/experiments/study2.yaml, so every
+# earlier experiment config (and its config hash) is unchanged.  Same schema as curriculum.yaml.
+datasets:
+  tasks:
+    # ---- Study 2 task pool (D-031, C9).  Revisions are the `main` commits resolved from the Hub
+    # API on 2026-12-16 by scripts/verify_tasks.py (parquet on main, no loading scripts); licences
+    # and gating checked the same day.  Re-verify on the run host before registering the pool.
+    topic:
+      task_name: Topic Classification
+      task_type: text_classification
+      description: "AG News 4-way news topic classification (Study 2 seed; classification family)."
+      hf_id: fancyzhx/ag_news
+      hf_revision: eb185aade064a813bc0b7f42de02595523103ca4
+      hf_config: null
+      pinned: true
+      license: "unknown (dataset card); research use"
+      primary_score: exact_match
+      metrics: [exact_match]
+      input_fields: [text]
+      target_field: label
+      prompt_template: "Classify the topic of the following news article as World, Sports, Business or Sci/Tech.\n\nArticle:\n{text}\n\nTopic:"
+      max_input_tokens: 256
+      max_target_tokens: 4
+      upstream_test_source: "upstream 'test' split (7 600 rows)"
+      row_adapter: label_to_text
+      row_adapter_options:
+        labels: {0: World, 1: Sports, 2: Business, 3: Sci/Tech}
+
+    yelp:
+      task_name: Review Sentiment (Yelp)
+      task_type: sentiment_classification
+      description: "Yelp polarity; near-domain shift of `sentiment` (IMDb) -- Study 2 held-out."
+      hf_id: fancyzhx/yelp_polarity
+      hf_revision: bbf1c97a1f0cf005e5aded43839fd814654a1557
+      hf_config: plain_text
+      pinned: true
+      license: "Yelp dataset terms (research use)"
+      primary_score: exact_match
+      metrics: [exact_match]
+      input_fields: [text]
+      target_field: label
+      prompt_template: "Classify the sentiment of the following review as positive or negative.\n\nReview:\n{text}\n\nSentiment:"
+      max_input_tokens: 512
+      max_target_tokens: 4
+      prompt_truncation: middle
+      upstream_test_source: "upstream 'test' split (38 000 rows)"
+      row_adapter: label_to_text
+      row_adapter_options:
+        labels: {0: negative, 1: positive}
+
+    rotten:
+      task_name: Movie Sentiment (Rotten Tomatoes)
+      task_type: sentiment_classification
+      description: "Rotten Tomatoes snippets; near-domain shift of `sentiment` -- Study 2 held-out."
+      hf_id: cornell-movie-review-data/rotten_tomatoes
+      hf_revision: aa13bc287fa6fcab6daf52f0dfb9994269ffea28
+      hf_config: null
+      pinned: true
+      license: "unknown (dataset card); Pang & Lee 2005 research release"
+      primary_score: exact_match
+      metrics: [exact_match]
+      input_fields: [text]
+      target_field: label
+      prompt_template: "Classify the sentiment of the following movie review as positive or negative.\n\nReview:\n{text}\n\nSentiment:"
+      max_input_tokens: 256
+      max_target_tokens: 4
+      upstream_test_source: "upstream 'test' split (1 066 rows)"
+      row_adapter: label_to_text
+      row_adapter_options:
+        labels: {0: negative, 1: positive}
+
+    adv_qa:
+      task_name: Adversarial QA
+      task_type: question_answering
+      description: "AdversarialQA (combined); near-domain shift of `qa` (SQuAD) -- Study 2 held-out."
+      hf_id: UCLNLP/adversarial_qa
+      hf_revision: c2d5f738db1ad21a4126a144dfbb00cb51e0a4a9
+      hf_config: adversarialQA
+      pinned: true
+      license: "CC BY-SA 4.0"
+      primary_score: token_f1
+      metrics: [exact_match, token_f1]
+      input_fields: [context, question]
+      target_field: answers
+      prompt_template: "Answer the question using only the context.\n\nContext:\n{context}\n\nQuestion: {question}\n\nAnswer:"
+      max_input_tokens: 512
+      max_target_tokens: 48
+      prompt_truncation: middle
+      upstream_test_source: "upstream 'validation' split (the 'test' split's answers are empty)"
+      row_adapter: passthrough
+      row_adapter_options:
+        list_target_pick: first
+
+    billsum:
+      task_name: Bill Summarization
+      task_type: summarization
+      description: "BillSum (US Congressional bills); near-domain shift of `sum` -- Study 2 held-out."
+      hf_id: FiscalNote/billsum
+      hf_revision: 3d8510441c06a3d9dfb32eb0d7f80151730bcc4f
+      hf_config: null
+      pinned: true
+      license: "CC0 1.0"
+      primary_score: rougeL
+      metrics: [rouge1, rouge2, rougeL]
+      input_fields: [text]
+      target_field: summary
+      prompt_template: "Summarize the following bill.\n\nBill:\n{text}\n\nSummary:"
+      max_input_tokens: 768
+      max_target_tokens: 128
+      prompt_truncation: middle
+      upstream_test_source: "upstream 'test' split (3 269 rows)"
+      row_adapter: passthrough
+      row_adapter_options:
+        list_target_pick: first
+
+    fewnerd:
+      task_name: Fine-grained NER (Few-NERD, coarse types)
+      task_type: named_entity_recognition
+      description: "Few-NERD supervised, 8 coarse types; near-domain shift of `ner` -- Study 2 held-out."
+      hf_id: DFKI-SLT/few-nerd
+      hf_revision: 205f3e9c9f3577ea2561d43f2f62dc249ab92d5b
+      hf_config: supervised
+      pinned: true
+      license: "CC BY-SA 4.0"
+      primary_score: entity_f1
+      metrics: [entity_f1, entity_f1_micro]
+      input_fields: [sentence]
+      target_field: ner_tags
+      prompt_template: "List the named entities in the sentence, one per line as TYPE: span, using the types person, organization, location, building, art, product, event and other. Answer none if there are none.\n\nSentence: {sentence}\n\nEntities:"
+      max_input_tokens: 256
+      max_target_tokens: 64
+      upstream_test_source: "upstream 'test' split (37 648 rows)"
+      row_adapter: conll_entities
+      row_adapter_options:
+        tag_names: [O, art, building, event, location, organization, other, person, product]   # coarse ClassLabel order
+        scheme: io                      # Few-NERD tags carry the type only (no B-/I- prefix)
+        empty_target: none
+
+    irony:
+      task_name: Irony Detection
+      task_type: text_classification
+      description: "TweetEval irony; look-alike of `sentiment` with different label semantics -- Study 2 held-out."
+      hf_id: cardiffnlp/tweet_eval
+      hf_revision: b3a375baf0f409c77e6bc7aa35102b7b3534f8be
+      hf_config: irony
+      pinned: true
+      license: "unknown (dataset card); per-subtask terms, research use"
+      primary_score: exact_match
+      metrics: [exact_match]
+      input_fields: [text]
+      target_field: label
+      prompt_template: "Classify the following tweet as ironic or not ironic.\n\nTweet:\n{text}\n\nLabel:"
+      max_input_tokens: 128
+      max_target_tokens: 4
+      upstream_test_source: "upstream 'test' split (784 rows)"
+      row_adapter: label_to_text
+      row_adapter_options:
+        labels: {0: not ironic, 1: ironic}
+
+    hate:
+      task_name: Hate Speech Detection
+      task_type: text_classification
+      description: "TweetEval hate; look-alike of `sentiment` with different label semantics -- Study 2 held-out."
+      hf_id: cardiffnlp/tweet_eval
+      hf_revision: b3a375baf0f409c77e6bc7aa35102b7b3534f8be
+      hf_config: hate
+      pinned: true
+      license: "unknown (dataset card); per-subtask terms, research use"
+      license_notes: "Contains offensive text by design."
+      primary_score: exact_match
+      metrics: [exact_match]
+      input_fields: [text]
+      target_field: label
+      prompt_template: "Classify the following tweet as hateful or not hateful.\n\nTweet:\n{text}\n\nLabel:"
+      max_input_tokens: 128
+      max_target_tokens: 4
+      upstream_test_source: "upstream 'test' split (2 970 rows)"
+      row_adapter: label_to_text
+      row_adapter_options:
+        labels: {0: not hateful, 1: hateful}
+
+    squad_v2:
+      task_name: QA with Unanswerable Questions
+      task_type: question_answering
+      description: "SQuAD 2.0; look-alike of `qa` where about half the questions are unanswerable -- Study 2 held-out."
+      hf_id: rajpurkar/squad_v2
+      hf_revision: 3ffb306f725f7d2ce8394bc1873b24868140c412
+      hf_config: squad_v2
+      pinned: true
+      license: "CC BY-SA 4.0"
+      primary_score: token_f1
+      metrics: [exact_match, token_f1]
+      input_fields: [context, question]
+      target_field: answers
+      prompt_template: "Answer the question using only the context. If the context does not contain the answer, answer unanswerable.\n\nContext:\n{context}\n\nQuestion: {question}\n\nAnswer:"
+      max_input_tokens: 512
+      max_target_tokens: 48
+      prompt_truncation: middle
+      upstream_test_source: "upstream 'validation' split (11 873 rows; test is not public)"
+      row_adapter: passthrough
+      row_adapter_options:
+        list_target_pick: first
+        empty_list_target: unanswerable
+
+    dbpedia:
+      task_name: Ontology Classification
+      task_type: text_classification
+      description: "DBpedia-14; look-alike of `topic` with a different label space -- Study 2 held-out."
+      hf_id: fancyzhx/dbpedia_14
+      hf_revision: 9abd46cf7fc8b4c64290f26993c540b92aa145ac
+      hf_config: dbpedia_14
+      pinned: true
+      license: "CC BY-SA 3.0"
+      primary_score: exact_match
+      metrics: [exact_match]
+      input_fields: [title, content]
+      target_field: label
+      prompt_template: "Classify the following Wikipedia entry as one of: Company, EducationalInstitution, Artist, Athlete, OfficeHolder, MeanOfTransportation, Building, NaturalPlace, Village, Animal, Plant, Album, Film, WrittenWork.\n\nTitle: {title}\n\nText:\n{content}\n\nCategory:"
+      max_input_tokens: 256
+      max_target_tokens: 6
+      upstream_test_source: "upstream 'test' split (70 000 rows)"
+      row_adapter: label_to_text
+      row_adapter_options:
+        labels: {0: Company, 1: EducationalInstitution, 2: Artist, 3: Athlete, 4: OfficeHolder,
+                 5: MeanOfTransportation, 6: Building, 7: NaturalPlace, 8: Village, 9: Animal,
+                 10: Plant, 11: Album, 12: Film, 13: WrittenWork}
+
+    gsm8k:
+      task_name: Grade-school Math
+      task_type: math_reasoning
+      description: "GSM8K with its worked solutions as targets; unlike every seed -- Study 2 held-out."
+      hf_id: openai/gsm8k
+      hf_revision: 740312add88f781978c0658806c59bc2815b9866
+      hf_config: main
+      pinned: true
+      license: "MIT"
+      primary_score: numeric_match
+      metrics: [numeric_match]
+      input_fields: [question]
+      target_field: answer
+      prompt_template: "Solve the following math problem. Show your working and end with the final answer after ####.\n\nProblem:\n{question}\n\nSolution:"
+      max_input_tokens: 256
+      max_target_tokens: 256
+      upstream_test_source: "upstream 'test' split (1 319 rows)"
+      row_adapter: passthrough
+      row_adapter_options:
+        list_target_pick: first
+
+    nli:
+      task_name: Natural Language Inference
+      task_type: text_classification
+      description: "SNLI 3-way NLI; unlike every seed -- Study 2 held-out."
+      hf_id: stanfordnlp/snli
+      hf_revision: cdb5c3d5eed6ead6e5a341c8e56e669bb666725b
+      hf_config: plain_text
+      pinned: true
+      license: "CC BY-SA 4.0"
+      primary_score: exact_match
+      metrics: [exact_match]
+      input_fields: [premise, hypothesis]
+      target_field: label
+      prompt_template: "Does the premise entail the hypothesis? Answer entailment, neutral or contradiction.\n\nPremise: {premise}\nHypothesis: {hypothesis}\n\nAnswer:"
+      max_input_tokens: 128
+      max_target_tokens: 4
+      upstream_test_source: "upstream 'test' split (10 000 rows; label -1 = no gold label, dropped)"
+      row_adapter: label_to_text
+      row_adapter_options:
+        labels: {0: entailment, 1: neutral, 2: contradiction}
+        skip_labels: [-1]
+
+    boolq:
+      task_name: Yes/No Questions
+      task_type: text_classification
+      description: "BoolQ yes/no reading comprehension; unlike every seed's output -- Study 2 held-out."
+      hf_id: google/boolq
+      hf_revision: 35b264d03638db9f4ce671b711558bf7ff0f80d5
+      hf_config: null
+      pinned: true
+      license: "CC BY-SA 3.0"
+      primary_score: exact_match
+      metrics: [exact_match]
+      input_fields: [passage, question]
+      target_field: answer
+      prompt_template: "Answer the question with yes or no, using the passage.\n\nPassage:\n{passage}\n\nQuestion: {question}?\n\nAnswer:"
+      max_input_tokens: 384
+      max_target_tokens: 4
+      prompt_truncation: middle
+      upstream_test_source: "upstream 'validation' split (3 270 rows; no public test)"
+      row_adapter: label_to_text
+      row_adapter_options:
+        labels: {"True": "yes", "False": "no"}

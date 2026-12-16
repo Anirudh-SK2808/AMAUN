@@ -106,7 +106,7 @@ def _flatten_text(value: Any) -> str:
     return str(value)
 
 
-def _reduce_target(spec: TaskSpec, raw_target: Any, pick: str) -> str:
+def _reduce_target(spec: TaskSpec, raw_target: Any, pick: str, empty_list_target: str | None = None) -> str:
     """Reduce a possibly list/dict-valued target to one string under an explicit policy.
 
     ``first`` reproduces the pre-change provider exactly; ``highest_score`` uses the parallel
@@ -125,6 +125,10 @@ def _reduce_target(spec: TaskSpec, raw_target: Any, pick: str) -> str:
         scores = target.get("score")
         target = target["text"]
     if isinstance(target, (list, tuple)):
+        if not target and empty_list_target is not None:
+            # D-031 (C9): SQuAD v2's unanswerable questions have an empty answer list by design;
+            # the task's configured text ("unanswerable") is then the target.
+            return str(empty_list_target)
         if not target:
             raise DataError(
                 f"task '{spec.task_id}': target field '{spec.target_field}' is an empty list; a "
@@ -182,7 +186,7 @@ class _Passthrough:
                 f"task '{spec.task_id}': dataset {spec.hf_id} row has target field "
                 f"'{spec.target_field}' set to null"
             )
-        return [(fields, _reduce_target(spec, raw_target, pick))]
+        return [(fields, _reduce_target(spec, raw_target, pick, options.get("empty_list_target")))]
 
 
 # --------------------------------------------------------------------------------------
@@ -421,6 +425,10 @@ class _LabelToText:
         fields = {name: _flatten_text(_require_field(spec, row, name)) for name in spec.input_fields}
         raw = _require_field(spec, row, spec.target_field)
         key = str(raw)
+        # D-031 (C9): labels that mean "no gold label" (SNLI's -1) are named explicitly and dropped;
+        # any other unmapped label still aborts.
+        if key in {str(v) for v in options.get("skip_labels") or []}:
+            return []
         mapping = {str(k): str(v) for k, v in labels.items()}
         if key not in mapping:
             raise DataError(
@@ -468,6 +476,9 @@ class _ConllEntities:
             raise DataError(f"task '{spec.task_id}': {len(tokens)} tokens but {len(tags)} tags")
         if tokens == list(options.get("skip_tokens") or []) or not tokens:
             return []
+        scheme = str(options.get("scheme", "bio"))
+        if scheme not in ("bio", "io"):
+            raise UnresolvedRowAdapterError(f"row_adapter '{self.name}': unknown scheme '{scheme}'")
         entities: list[tuple[str, list[str]]] = []
         open_kind: str | None = None          # type of the entity the previous token belongs to
         for token, tag in zip(tokens, tags):
@@ -475,7 +486,12 @@ class _ConllEntities:
             if label == "O":
                 open_kind = None
                 continue
-            prefix, _, kind = label.partition("-")
+            if scheme == "io":
+                # D-031 (C9): Few-NERD tags carry the type only (``person``); consecutive tokens of
+                # one type form one entity, as in the dataset's own evaluation.
+                prefix, kind = ("I" if open_kind == label else "B"), label
+            else:
+                prefix, _, kind = label.partition("-")
             if prefix == "I" and open_kind == kind:
                 entities[-1][1].append(token)
             else:

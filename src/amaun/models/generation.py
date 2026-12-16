@@ -39,7 +39,7 @@ class GenerationConfig:
             batch_size=int(section.get("batch_size", 1)),
         )
 
-    def to_kwargs(self, *, pad_token_id: int | None, eos_token_id: int | None) -> dict[str, Any]:
+    def to_kwargs(self, *, pad_token_id: int | None, eos_token_id: int | list[int] | None) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "do_sample": self.do_sample,
             "num_beams": self.num_beams,
@@ -59,3 +59,28 @@ class GenerationConfig:
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def stop_token_ids(tokenizer: Any, model: Any | None = None) -> list[int]:
+    """Token ids that end a generation, on every scoring path (D-032).
+
+    The tokenizer's EOS first, then each EOS id the checkpoint's ``generation_config`` lists.
+    Instruct checkpoints can end a turn with a token that is not the tokenizer's EOS (Gemma 4 E4B:
+    tokenizer EOS 1, generation_config ``[1, 106, 50]``); stopping on the tokenizer's alone would let
+    the untrained backbone run past its answer to the token cap.  Training targets still end with
+    the tokenizer's EOS (``preprocess``), which is in this set.
+    """
+    ids: list[int] = []
+    sources = (getattr(tokenizer, "eos_token_id", None),
+               getattr(getattr(model, "generation_config", None), "eos_token_id", None))
+    for value in sources:
+        for token in value if isinstance(value, (list, tuple)) else [value]:
+            if token is not None and int(token) not in ids:
+                ids.append(int(token))
+    return ids
+
+
+def eos_kwarg(tokenizer: Any, model: Any | None = None) -> int | list[int] | None:
+    """``stop_token_ids`` as ``generate``'s ``eos_token_id``: an int when there is one id (as before)."""
+    ids = stop_token_ids(tokenizer, model)
+    return None if not ids else ids[0] if len(ids) == 1 else ids

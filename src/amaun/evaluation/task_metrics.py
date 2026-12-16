@@ -173,6 +173,30 @@ def perplexity_from_loss(mean_token_loss: float) -> float:
 # -- registry ------------------------------------------------------------------------
 PairMetric = Callable[[str, str], float]
 
+_NUMBER = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+
+def final_number(text: str) -> float | None:
+    """The final numeric answer of a GSM8K-style text: the number after the last ``####`` marker if
+    there is one, else the last number in the text.  Thousands separators and ``$`` are ignored."""
+    tail = text.rsplit("####", 1)[1] if "####" in text else text
+    found = _NUMBER.findall(tail.replace("$", ""))
+    if not found:
+        return None
+    try:
+        return float(found[-1 if "####" not in text else 0].replace(",", ""))
+    except ValueError:
+        return None
+
+
+def numeric_match(prediction: str, reference: str) -> float:
+    """D-031 (C9, GSM8K): 1.0 when the prediction's final number equals the reference's."""
+    expected, got = final_number(reference), final_number(prediction)
+    if expected is None or got is None:
+        return 0.0
+    return 1.0 if abs(expected - got) <= 1e-6 * max(1.0, abs(expected)) else 0.0
+
+
 PAIRWISE_METRICS: dict[str, PairMetric] = {
     "exact_match": exact_match,
     "token_f1": token_f1,
@@ -180,6 +204,7 @@ PAIRWISE_METRICS: dict[str, PairMetric] = {
     "rouge2": lambda p, r: rouge_n(p, r, 2),
     "rougeL": rouge_l,
     "entity_f1": entity_f1,
+    "numeric_match": numeric_match,
 }
 
 # Metrics computed by a configured model-based scorer (``scorers`` argument below).

@@ -29,6 +29,9 @@ class TaskType(str, enum.Enum):
     DOMAIN_GENERATION = "domain_generation"
     SENTIMENT_CLASSIFICATION = "sentiment_classification"
     NAMED_ENTITY_RECOGNITION = "named_entity_recognition"
+    # D-031 (C9): Study 2 task pool.
+    TEXT_CLASSIFICATION = "text_classification"      # topic, irony, hate, NLI, yes/no QA
+    MATH_REASONING = "math_reasoning"                # GSM8K
 
 
 @dataclass(frozen=True)

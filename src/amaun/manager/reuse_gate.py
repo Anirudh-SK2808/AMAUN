@@ -69,6 +69,9 @@ class ReuseGateConfig:
     probe_examples: int
     require_gain_over_backbone: bool
     min_train_examples: int
+    # C4 (FR-S4.1): how equal predicted gaps are broken.  ``id`` (Study 1): the larger candidate id;
+    # ``similarity``: the smaller task-representation distance d_task_sq, then the larger id.
+    tie_break: str = "id"
 
     @classmethod
     def from_config(cls, section: Mapping[str, Any]) -> "ReuseGateConfig":
@@ -84,6 +87,7 @@ class ReuseGateConfig:
             probe_examples=int(section["probe_examples"]),
             require_gain_over_backbone=bool(section["require_gain_over_backbone"]),
             min_train_examples=int(section["min_train_examples"]),
+            tie_break=str(section.get("tie_break", "id")),
         )
 
 
@@ -92,9 +96,14 @@ class ReuseGateConfig:
 # --------------------------------------------------------------------------------------
 
 
-def support_probe_batches(tokenizer: Any, task: TaskSpec, splits: TaskSplits, *, count: int) -> list:
-    """SUPPORT batches (pairs, as the runner's probes) -- the only split the gate reads."""
-    examples = list(manager_guard(splits).get(SplitName.SUPPORT))[:count]
+def support_probe_batches(tokenizer: Any, task: TaskSpec, splits: TaskSplits, *, count: int,
+                          indices: Sequence[int] | None = None) -> list:
+    """SUPPORT batches (pairs, as the runner's probes) -- the only split the gate reads.
+
+    ``indices`` (C4 draws) selects those SUPPORT rows instead of the first ``count``.
+    """
+    support = list(manager_guard(splits).get(SplitName.SUPPORT))
+    examples = [support[i] for i in indices] if indices is not None else support[:count]
     return [
         collate(tokenizer, examples[i : i + 2], max_input_tokens=task.max_input_tokens,
                 max_target_tokens=task.max_target_tokens, prompt_truncation=task.prompt_truncation)
@@ -262,7 +271,15 @@ class ReuseGate:
         if not pool:
             return GateDecision(False, None, predicted, eligible,
                                 "no candidate improves on the frozen backbone on SUPPORT: train")
-        best = max(pool, key=lambda cid: (predicted[cid], cid))
+        if self.config.tie_break == "similarity":
+            def distance(cid: str) -> float:
+                value = candidate_features[cid].get("d_task_sq")
+                return float(value) if value is not None else float("inf")
+            best = max(pool, key=lambda cid: (predicted[cid], -distance(cid), cid))
+        elif self.config.tie_break == "id":
+            best = max(pool, key=lambda cid: (predicted[cid], cid))
+        else:
+            raise ManagerError(f"unknown utility.reuse_gate.tie_break '{self.config.tie_break}'")
         if predicted[best] >= -self.config.tolerance:
             return GateDecision(True, best, predicted, eligible,
                                 f"predicted reuse gap {predicted[best]:.4f} >= -{self.config.tolerance}: "

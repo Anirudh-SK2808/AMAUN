@@ -1,0 +1,275 @@
+# Study 2 (D-031): the pre-registered revision study for RINENG-D-26-27171.
+# Plan: docs/rineng_revision_plan.md.  Specs: specs/rineng_study2/, specs/rineng_study2_backbones/.
+#
+#   .venv/bin/python scripts/run_study2.py --config configs/experiments/study2.yaml \
+#       --run-mode actual --backbone qwen2.5-1.5b-instruct --seed 1234
+#   (backbones: qwen2.5-1.5b-instruct | gemma-4-e4b-it | ministral-3-8b-instruct; seeds 1234 2345 3456)
+#
+# PROVISIONAL until registered (D-031: the task pool, partition parameters and scoring path each get
+# their own decision-register entry before Study 2 reads any TEST row).  Builds on l4_full_study.yaml
+# (same phases, criteria and scoring code) and changes only what Study 2 changes.
+includes:
+  - experiments/l4_full_study.yaml
+  - datasets/study2_tasks.yaml
+
+experiment_id: study2
+
+experiment:
+  seeds: [1234, 2345, 3456]
+  deterministic: true
+
+# ---- Study 2 task pool (C9): 12 seed tasks (>= 2 per family) and 12 held-out tasks ----------------
+datasets:
+  order: [sum, xsum, qa, qa-B, domain, sentiment, sentiment-B, instr, longform, dialog, ner, topic,
+          yelp, rotten, adv_qa, billsum, fewnerd, irony, hate, squad_v2, dbpedia, gsm8k, nli, boolq]
+
+data:
+  # Small upstream training splits use exact counts (as FinQA does): irony 2 862 rows, GSM8K 7 473.
+  task_split_counts:
+    domain: {train: 5656, validation: 250, support: 250}
+    irony: {train: 2062, validation: 400, support: 400}
+    gsm8k: {train: 5973, validation: 750, support: 750}
+  task_split_caps:
+    domain: {train: 5656, validation: 250, support: 250}
+    irony: {train: 2062, validation: 400, support: 400}
+    gsm8k: {train: 5973, validation: 750, support: 750}
+  volumes:
+    topic:    {train_pool: 9000, test: 300, test_split: test}
+    yelp:     {train_pool: 9000, test: 300, test_split: test}
+    rotten:   {train_pool: 8530, test: 300, test_split: test}
+    adv_qa:   {train_pool: 9000, test: 300, test_split: validation}
+    billsum:  {train_pool: 9000, test: 300, test_split: test}
+    fewnerd:  {train_pool: 9000, test: 300, test_split: test}
+    irony:    {train_pool: 2862, test: 300, test_split: test}
+    hate:     {train_pool: 9000, test: 300, test_split: test}
+    squad_v2: {train_pool: 9000, test: 300, test_split: validation}
+    dbpedia:  {train_pool: 9000, test: 300, test_split: test}
+    gsm8k:    {train_pool: 7473, test: 300, test_split: test}
+    nli:      {train_pool: 9000, test: 300, test_split: test}
+    boolq:    {train_pool: 9000, test: 300, test_split: validation}
+
+# ---- H100 settings (C6): same effective batch (16) as Study 1, no gradient checkpointing (80 GB) ----
+training:
+  batch_size: 16
+  gradient_accumulation_steps: 1
+  gradient_checkpointing: false
+
+generation:
+  batch_size: 8                # replaced by the vLLM path once it is validated (C6, D-031)
+
+evaluation:
+  # C6: `hf` (Hugging Face generate, merged weights) until scripts/validate_vllm_scoring.py passes
+  # on this backbone under the rule below; then `vllm` for every policy alike (registered) ...
+  backend: hf
+  # ... except the sequential stream's TEST scores (Phase 6: every policy and baseline, arrival,
+  # re-evaluation and final), which stay on HF: SAPT mixes adapters per input and has no vLLM path,
+  # so one engine scores every arm compared with it (D-032).
+  stream_test_backend: hf
+  vllm:
+    base_url: http://127.0.0.1:8100
+    served_model: base
+    adapter_dir: results/vllm_adapters
+    max_loaded: 8
+    request_batch: 256
+    # D-032 (adopted 2026-12-16): per task, vLLM may be no further from HF (batch 8) than HF at
+    # reference_batch_size is, on the backbone with the same VALIDATION examples (the HF noise floor).
+    validation: {reference_batch_size: 1, identical_margin: 0.05, score_margin: 0.01, sign_test_alpha: 0.05,
+                 n: 100, n_for: {gsm8k: 300}}
+
+decision_study:
+  required_backbone: null      # one config, three backbones (--backbone)
+  time_budget_hours: 96
+  initial_adapters:
+    - {adapter_id: seed-sum,         task: sum,         role: "summarization (news)"}
+    - {adapter_id: seed-xsum,        task: xsum,        role: "summarization (extreme)"}
+    - {adapter_id: seed-qa,          task: qa,          role: "extractive QA"}
+    - {adapter_id: seed-qa-B,        task: qa-B,        role: "same-task duplicate of seed-qa"}
+    - {adapter_id: seed-domain,      task: domain,      role: "financial numeric QA"}
+    - {adapter_id: seed-sentiment,   task: sentiment,   role: "sentiment (movies)"}
+    - {adapter_id: seed-sentiment-B, task: sentiment-B, role: "same-task duplicate of seed-sentiment"}
+    - {adapter_id: seed-instr,       task: instr,       role: "instruction following"}
+    - {adapter_id: seed-longform,    task: longform,    role: "long-form answers"}
+    - {adapter_id: seed-dialog,      task: dialog,      role: "dialogue"}
+    - {adapter_id: seed-ner,         task: ner,         role: "NER (CoNLL)"}
+    - {adapter_id: seed-topic,       task: topic,       role: "topic classification"}
+  # Three strata fixed by design (D-031): near-domain shift, look-alike with different semantics,
+  # unrelated.  `kind` is the stratum; `related_to` the seed it is designed against.
+  evaluation_tasks:
+    - {task: yelp,     kind: near_domain, related_to: seed-sentiment}
+    - {task: rotten,   kind: near_domain, related_to: seed-sentiment}
+    - {task: adv_qa,   kind: near_domain, related_to: seed-qa}
+    - {task: billsum,  kind: near_domain, related_to: seed-sum}
+    - {task: fewnerd,  kind: near_domain, related_to: seed-ner}
+    - {task: irony,    kind: look_alike,  related_to: seed-sentiment}
+    - {task: hate,     kind: look_alike,  related_to: seed-sentiment}
+    - {task: squad_v2, kind: look_alike,  related_to: seed-qa}
+    - {task: dbpedia,  kind: look_alike,  related_to: seed-topic}
+    - {task: gsm8k,    kind: unrelated,   related_to: null}
+    - {task: nli,      kind: unrelated,   related_to: null}
+    - {task: boolq,    kind: unrelated,   related_to: null}
+
+full_study:
+  reference_run: null
+  reference_tasks: []
+  reuse_adapters: null           # every seed adapter is trained in Study 2
+  fusion_pair_adapters: [seed-sum, seed-qa, seed-sentiment]
+  # Phase 2 grid.  C2: with require_byte_saving only configs whose fused adapter stores at most one
+  # rank-r adapter are eligible (refactorize_svd), so a FUSE can save bytes over CREATE; the lossless
+  # configs are still measured and reported.
+  fusion_grid:
+    - name: F-0
+      reference: true
+      fusion: {storage: refactorize_svd, steps: 100, coefficient: {parameterisation: softmax_k, init_value: 0.5}}
+      kd: {lambda: 1.0}
+    - name: F-a
+      fusion: {storage: keep_components, steps: 100, coefficient: {parameterisation: softmax_k, init_value: 0.5}}
+      kd: {lambda: 0.1}
+    - name: F-c
+      fusion: {storage: keep_components, steps: 100, coefficient: {parameterisation: free, init_value: 1.0}}
+      kd: {lambda: 0.1}
+    - name: F-e
+      fusion: {storage: keep_components, steps: 0, coefficient: {parameterisation: softmax_k, init_value: 0.5}}
+      kd: {lambda: 0.0}
+    - name: S-a
+      fusion: {storage: refactorize_svd, steps: 100, coefficient: {parameterisation: softmax_k, init_value: 0.5}}
+      kd: {lambda: 0.1}
+    - name: S-b
+      fusion: {storage: refactorize_svd, steps: 100, coefficient: {parameterisation: softmax_k, init_value: 0.5}}
+      kd: {lambda: 0.0}
+    - name: S-c
+      fusion: {storage: refactorize_svd, steps: 100, coefficient: {parameterisation: free, init_value: 1.0}}
+      kd: {lambda: 0.1}
+    - name: S-e
+      fusion: {storage: refactorize_svd, steps: 0, coefficient: {parameterisation: softmax_k, init_value: 0.5}}
+      kd: {lambda: 0.0}
+  fusion_selection: {require_byte_saving: true}
+  # VALIDATION generations behind each measured label: 150 short-output, 100 long-output.
+  label_examples: {qa: 150, adv_qa: 150, squad_v2: 150, domain: 150, sentiment: 150, yelp: 150, rotten: 150,
+                   irony: 150, hate: 150, topic: 150, dbpedia: 150, nli: 150, boolq: 150, ner: 150, fewnerd: 150,
+                   sum: 100, xsum: 100, billsum: 100, longform: 100, instr: 100, dialog: 100, gsm8k: 100}
+  eligibility_examples: {qa: 150, adv_qa: 150, squad_v2: 150, domain: 150, sentiment: 150, yelp: 150, rotten: 150,
+                         irony: 150, hate: 150, topic: 150, dbpedia: 150, nli: 150, boolq: 150, ner: 150,
+                         fewnerd: 150, sum: 100, xsum: 100, billsum: 100, longform: 100, instr: 100, dialog: 100,
+                         gsm8k: 100}
+  # TEST: 300 short-output, 150 long-output.  Duplicates inherit the original's.
+  test_examples: {qa: 300, adv_qa: 300, squad_v2: 300, domain: 300, sentiment: 300, yelp: 300, rotten: 300,
+                  irony: 300, hate: 300, topic: 300, dbpedia: 300, nli: 300, boolq: 300, ner: 300, fewnerd: 300,
+                  sum: 150, xsum: 150, billsum: 150, longform: 150, instr: 150, dialog: 150, gsm8k: 150}
+  probe_examples: 64               # C4: was 16 (saturated on sentiment-B)
+  reuse_gate_draws: 20             # C4: K independent SUPPORT draws per held-out task
+  fuse_top_k: null                 # FR-SD.3: FUSE into every candidate
+  policies: [amaun_v2, amaun, amaun_train_first, amaun_v0, probe_rule, fixed_rule, always_separate,
+             always_merge, reuse_only, fuse_only]
+  utility_cv: {holdout: both_roles, nested_selection: true}     # C5
+  caps: [null, 12]                 # Phase 5 at the cap = the 12 seeds
+  related_groups: [[sum, xsum, billsum, longform], [qa, adv_qa, squad_v2, domain, boolq],
+                   [sentiment, yelp, rotten, irony, hate], [instr, dialog, longform], [ner, fewnerd],
+                   [topic, dbpedia]]
+  criteria: {equivalence: 0.98, forgetting: 0.01, eligibility: 0.05, bootstrap_resamples: 1000,
+             cost_basis: bytes,                                   # C2
+             sensitivity: [[0.95, 0.02], [0.99, 0.005]]}          # C2 secondary margins
+  memory_limit_gb: 75
+
+utility:
+  reuse_gate:
+    tie_break: similarity          # C4
+
+study2:
+  fused_host_pairs: 30             # FR-SD.2
+  # D-031 fallback, applied only if the day-one projection exceeds the available GPU time (set
+  # enabled: true then, before any run starts): top-4 FUSE candidates + every policy's choice.
+  fuse_fallback: {enabled: false, seeds: [2345, 3456], top_k: 4}
+  reuse_gate_draw_pool: 256
+  compression: {validation_top_k: 3}
+  stream:
+    tasks: [sum, xsum, qa, qa-B, domain, sentiment, sentiment-B, instr, longform, dialog, ner, topic,
+            yelp, rotten, adv_qa, billsum, fewnerd, irony, hate, squad_v2, dbpedia, gsm8k, nli, boolq]
+    orders:
+      - {name: random, kind: random}                                   # one per seed
+      - {name: related_first, kind: related_first, seeds: [1234]}
+      - {name: unrelated_first, kind: unrelated_first, seeds: [1234]}
+    policies: [amaun_v2, amaun, always_separate, probe_rule, fixed_rule, compress_val]
+    caps: [null, 8]
+    baselines: [olora, inflora, sapt]
+  # C8 (R1-5): multi-client simulation, Qwen2.5-1.5B only (D-031), run by
+  # scripts/run_federated_study2.py after (or with) Phases 0-4 of the same backbone and seed.
+  federated:
+    clients: [4, 8]
+    alphas: [0.1, 1.0]                  # Dirichlet concentration of each task's TRAIN rows
+    arms: [gated, fedavg_lora, none]
+    tasks: [sum, xsum, billsum, qa, adv_qa, squad_v2, sentiment, yelp, rotten, ner, fewnerd, topic, dbpedia]
+    round_every: 2                      # aggregation every 2 arrival steps
+    min_client_rows: 300                # a client works on a task only with at least this many TRAIN rows
+    aggregation: svd_refactor_fedavg    # dW-level FedAvg, refactorised to rank r (constant payload)
+
+run_mode_overrides:
+  dummy:
+    datasets:
+      order: [sum, qa, qa-B, sentiment, topic, yelp, irony, gsm8k]
+    data:
+      task_split_counts:
+        domain: {train: 12, validation: 6, support: 6}
+        irony: {train: 12, validation: 6, support: 6}
+        gsm8k: {train: 12, validation: 6, support: 6}
+      task_split_caps:
+        domain: {train: 12, validation: 6, support: 6}
+        irony: {train: 12, validation: 6, support: 6}
+        gsm8k: {train: 12, validation: 6, support: 6}
+    training:
+      max_steps: 2
+      batch_size: 2
+      gradient_accumulation_steps: 1
+      gradient_checkpointing: true
+    generation:
+      batch_size: 4
+    decision_study:
+      initial_adapters:
+        - {adapter_id: seed-sum,       task: sum,       role: "summarization"}
+        - {adapter_id: seed-qa,        task: qa,        role: "QA"}
+        - {adapter_id: seed-qa-B,      task: qa-B,      role: "duplicate of seed-qa"}
+        - {adapter_id: seed-sentiment, task: sentiment, role: "sentiment"}
+        - {adapter_id: seed-topic,     task: topic,     role: "topic"}
+      evaluation_tasks:
+        - {task: yelp,  kind: near_domain, related_to: seed-sentiment}
+        - {task: irony, kind: look_alike,  related_to: seed-sentiment}
+        - {task: gsm8k, kind: unrelated,   related_to: null}
+    full_study:
+      fusion_grid:
+        - {name: F-0, reference: true, fusion: {storage: refactorize_svd, steps: 2,
+                                                coefficient: {parameterisation: softmax_k, init_value: 0.5}},
+           kd: {lambda: 1.0}}
+        - {name: F-c, fusion: {storage: keep_components, steps: 2,
+                               coefficient: {parameterisation: free, init_value: 1.0}}, kd: {lambda: 0.1}}
+        - {name: S-c, fusion: {storage: refactorize_svd, steps: 2,
+                               coefficient: {parameterisation: free, init_value: 1.0}}, kd: {lambda: 0.1}}
+        - {name: S-e, fusion: {storage: refactorize_svd, steps: 0,
+                               coefficient: {parameterisation: softmax_k, init_value: 0.5}}, kd: {lambda: 0.0}}
+      label_examples: {qa: 3, sentiment: 3, sum: 3, topic: 3, yelp: 3, irony: 3, gsm8k: 3}
+      eligibility_examples: {yelp: 3, irony: 3, gsm8k: 3}
+      test_examples: {qa: 3, sentiment: 3, sum: 3, topic: 3, yelp: 3, irony: 3, gsm8k: 3}
+      probe_examples: 2
+      reuse_gate_draws: 2
+      caps: [null, 5]
+      utility_fit_gate: {min_pairs: 4, min_beneficial_fraction: 0.0, max_beneficial_fraction: 1.0}
+    study2:
+      fused_host_pairs: 2
+      reuse_gate_draw_pool: 4
+      compression: {validation_top_k: 1}
+      stream:
+        tasks: [sum, qa, sentiment, topic, yelp, irony]
+        orders:
+          - {name: random, kind: random}
+          - {name: related_first, kind: related_first}
+        policies: [amaun_v2, always_separate, compress_val]
+        caps: [null, 3]
+        baselines: [olora, inflora, sapt]
+      federated:
+        clients: [2]
+        alphas: [1.0]
+        arms: [gated, fedavg_lora, none]
+        tasks: [sum, qa, sentiment, topic]
+        round_every: 1
+        min_client_rows: 2
+      baseline_settings:
+        sapt: {reflection_steps: 2, pseudo_samples_per_task: 2, pseudo_max_tokens: 4}
+        inflora: {activation_tokens: 32, activation_batches: 2}

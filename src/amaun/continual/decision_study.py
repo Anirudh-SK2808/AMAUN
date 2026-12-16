@@ -145,9 +145,11 @@ class StudyConfig:
             EvaluationTask(str(t["task"]), str(t["kind"]), t.get("related_to"))
             for t in (section.get("evaluation_tasks") or [])
         ]
+        # Study 1: similar | different.  Study 2 (D-031): the three strata fixed by design.
+        kinds = ("similar", "different", "near_domain", "look_alike", "unrelated")
         for task in tasks:
-            if task.kind not in ("similar", "different"):
-                raise PreconditionError(f"evaluation task '{task.task_id}' kind must be similar|different")
+            if task.kind not in kinds:
+                raise PreconditionError(f"evaluation task '{task.task_id}' kind must be one of {kinds}")
         initial_tasks = {a.task_id for a in adapters}
         overlap = initial_tasks & {t.task_id for t in tasks}
         if overlap:

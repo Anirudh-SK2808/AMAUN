@@ -39,6 +39,52 @@ from amaun.utils.logging import get_logger
 log = get_logger("manager.utility_cv")
 
 
+HOLDOUTS = ("new_task", "both_roles")
+
+
+@dataclass(frozen=True)
+class Holdout:
+    """How a fold is formed (C5, FR-S5.1).
+
+    ``new_task`` (Study 1): the held-out task is removed as the *incoming* task only.
+    ``both_roles``: additionally, every training pair whose *host* is in the held-out group is
+    removed, so the fold never saw the task in either role.  ``groups`` maps a task to its group
+    (a task and its same-task duplicates share one); without it every task is its own group.
+    """
+
+    mode: str = "new_task"
+    groups: Mapping[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in HOLDOUTS:
+            raise ValueError(f"unknown utility_cv holdout '{self.mode}'; expected one of {HOLDOUTS}")
+
+    def group(self, task: str | None) -> str | None:
+        if task is None:
+            return None
+        return (self.groups or {}).get(task, task)
+
+    def folds(self, examples: Sequence[SupervisionExample]):
+        """Yield ``(held_out_group, train, test)``; test = pairs whose incoming task is in the group."""
+        for held_out in sorted({self.group(e.task_id) for e in examples}):
+            test = [e for e in examples if self.group(e.task_id) == held_out]
+            train = [e for e in examples if self.group(e.task_id) != held_out]
+            if self.mode == "both_roles":
+                missing = [e for e in train if e.host_task is None]
+                if missing:
+                    raise ValueError("both_roles holdout needs host_task on every supervision example")
+                train = [e for e in train if self.group(e.host_task) != held_out]
+            yield held_out, train, test
+
+
+NEW_TASK = Holdout()
+
+
+def _holdout_kwargs(holdout: Holdout) -> dict[str, Any]:
+    """Pass a holdout on only when it is not Study 1's, so Study 1's call signature is unchanged."""
+    return {} if holdout == NEW_TASK else {"holdout": holdout}
+
+
 @dataclass
 class FitGate:
     min_pairs: int
@@ -238,14 +284,13 @@ def _heldout_mse(model: torch.nn.Module, normalizer: FeatureNormalizer, examples
 
 
 def select_hyper(cfg: ResolvedConfig, examples: Sequence[SupervisionExample], spec: ModelSpec, *,
-                 fit_split: str) -> tuple[float, dict[str, float]]:
+                 fit_split: str, holdout: Holdout = NEW_TASK) -> tuple[float, dict[str, float]]:
     """Inner leave-one-task-out over ``examples`` only: the grid value with the lowest mean held-out
     MSE.  Ties go to the simpler model (fewer epochs, larger lambda)."""
-    tasks = sorted({e.task_id for e in examples})
+    folds = [(g, tr, te) for g, tr, te in holdout.folds(examples) if tr and te]
+    tasks = [g for g, _, _ in folds]
     totals = {value: 0.0 for value in spec.grid}
-    for held_out in tasks:
-        train = [e for e in examples if e.task_id != held_out]
-        test = [e for e in examples if e.task_id == held_out]
+    for held_out, train, test in folds:
         if spec.kind == "ridge":
             for lam in spec.grid:
                 model, normalizer = _fit_revised(cfg, train, spec, lam, fit_split=fit_split)
@@ -280,17 +325,18 @@ def _decision_accuracy(oof: list[dict[str, Any]]) -> float | None:
     return sum(hits) / len(hits) if hits else None
 
 
-def cv_model(cfg: ResolvedConfig, supervision: SupervisionSet, spec: ModelSpec) -> dict[str, Any]:
+def cv_model(cfg: ResolvedConfig, supervision: SupervisionSet, spec: ModelSpec, *,
+             holdout: Holdout = NEW_TASK) -> dict[str, Any]:
     """Nested leave-one-new-task-out CV of one candidate, then its refit on every pair."""
     examples, split = list(supervision.examples), supervision.fit_split
     run_mode = cfg.run_mode.value
     oof: list[dict[str, Any]] = []
     squared = {h: 0.0 for h in OUTCOME_HEADS}
     folds = []
-    for held_out in sorted({e.task_id for e in examples}):
-        train = [e for e in examples if e.task_id != held_out]
-        test = [e for e in examples if e.task_id == held_out]
-        hyper, _ = select_hyper(cfg, train, spec, fit_split=split)
+    for held_out, train, test in holdout.folds(examples):
+        if not train:
+            continue
+        hyper, _ = select_hyper(cfg, train, spec, fit_split=split, **_holdout_kwargs(holdout))
         model, normalizer = _fit_revised(cfg, train, spec, hyper, fit_split=split)
         features, targets = SupervisionSet(examples=test).tensors(normalizer, run_mode, OUTCOME_HEADS)
         with torch.no_grad():
@@ -299,13 +345,14 @@ def cv_model(cfg: ResolvedConfig, supervision: SupervisionSet, spec: ModelSpec) 
         for i, example in enumerate(test):
             for j, head in enumerate(OUTCOME_HEADS):
                 squared[head] += float(error[i, j] ** 2)
-            oof.append({"task_id": held_out, "candidate_id": example.candidate_id, "utility_oof": utility[i],
+            oof.append({"task_id": example.task_id, "candidate_id": example.candidate_id, "utility_oof": utility[i],
                         "beneficial": example.beneficial, "relative_new": float(example.targets["primary_score"]),
                         "forgetting": float(example.targets["forgetting"])})
         folds.append({"held_out_task": held_out, "train_tasks": sorted({e.task_id for e in train}),
+                      "n_train": len(train), "n_test": len(test), "holdout": holdout.mode,
                       "hyper": hyper, "n_active_features": normalizer.n_active})
     accuracy = _decision_accuracy(oof)
-    hyper, curve = select_hyper(cfg, examples, spec, fit_split=split)
+    hyper, curve = select_hyper(cfg, examples, spec, fit_split=split, **_holdout_kwargs(holdout))
     model, normalizer = _fit_revised(cfg, examples, spec, hyper, fit_split=split)
     return {"name": spec.name, "kind": spec.kind, "hyper_name": "epochs" if spec.kind == "nn" else "lambda",
             "final_hyper": hyper, "final_selection_curve": curve, "folds": folds, "out_of_fold": oof,
@@ -334,22 +381,27 @@ class RevisedResult:
     normalizer: FeatureNormalizer | None = None
     thresholds: Thresholds | None = None
     reports: list[dict[str, Any]] = field(default_factory=list)
+    holdout: str = "new_task"
+    nested: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"fitted": self.fitted, "reason": self.reason, "selected": self.selected,
                 "selection_rule": SELECTION_RULE,
+                **({"holdout": self.holdout} if self.holdout != "new_task" else {}),
+                **({"nested_evaluation": self.nested} if self.nested is not None else {}),
                 "thresholds": self.thresholds.as_dict() if self.thresholds else None,
                 "candidates": [{k: v for k, v in r.items() if k not in ("model", "normalizer")}
                                for r in self.reports]}
 
 
 def fit_revised(cfg: ResolvedConfig, supervision: SupervisionSet, *, gate: FitGate,
-                specs: Sequence[ModelSpec]) -> RevisedResult:
+                specs: Sequence[ModelSpec], holdout: Holdout = NEW_TASK,
+                nested_selection: bool = False) -> RevisedResult:
     """Gate -> nested CV of every candidate -> rule-based selection -> tau_u from its out-of-fold."""
     ok, reason = gate.check([e.beneficial for e in supervision.examples])
     if not ok:
         return RevisedResult(fitted=False, reason=reason)
-    reports = [cv_model(cfg, supervision, spec) for spec in specs]
+    reports = [cv_model(cfg, supervision, spec, holdout=holdout) for spec in specs]
     chosen = select_revised(reports)
     oof = chosen["out_of_fold"]
     picked = select_thresholds(cfg.section("manager")["threshold"],
@@ -360,5 +412,57 @@ def fit_revised(cfg: ResolvedConfig, supervision: SupervisionSet, *, gate: FitGa
                             notes=f"{chosen['name']}: selected on nested out-of-fold utilities: {picked.notes}")
     log.info("D-029 utility models: %s; selected %s", {r["name"]: (r["oof_decision_accuracy"],
              round(r["per_head_oof_mse"].get("primary_score", float("nan")), 3)) for r in reports}, chosen["name"])
+    nested = nested_evaluation(cfg, supervision, specs, holdout=holdout) if nested_selection else None
     return RevisedResult(fitted=True, reason=reason, selected=chosen["name"], model=chosen["model"],
-                         normalizer=chosen["normalizer"], thresholds=thresholds, reports=list(reports))
+                         normalizer=chosen["normalizer"], thresholds=thresholds, reports=list(reports),
+                         holdout=holdout.mode, nested=nested)
+
+
+def nested_evaluation(cfg: ResolvedConfig, supervision: SupervisionSet, specs: Sequence[ModelSpec], *,
+                      holdout: Holdout) -> dict[str, Any]:
+    """C5 (FR-S5.2): the whole selection -- model family, hyperparameter, tau_u -- inside each outer fold.
+
+    For every held-out group: model selection by :data:`SELECTION_RULE` on the fold's own inner CV,
+    tau_u from that inner out-of-fold, refit on the fold's training pairs, then one decision per
+    held-out incoming task: FUSE into the highest-utility host if U >= tau_u, else CREATE.  Correct
+    when it fuses into a beneficial host, or creates when no host is beneficial.  Unbiased for the
+    selection procedure, unlike the out-of-fold accuracy of the already-selected model.
+    """
+    examples = list(supervision.examples)
+    run_mode = cfg.run_mode.value
+    rows: list[dict[str, Any]] = []
+    for held_out, train, test in holdout.folds(examples):
+        if not train or not test or len({holdout.group(e.task_id) for e in train}) < 2:
+            continue
+        inner = SupervisionSet(examples=train, fit_split=supervision.fit_split)
+        reports = [cv_model(cfg, inner, spec, holdout=holdout) for spec in specs]
+        chosen = select_revised(reports)
+        oof = chosen["out_of_fold"]
+        flags = [r["beneficial"] for r in oof]
+        try:
+            picked = select_thresholds(cfg.section("manager")["threshold"],
+                                       observed_utilities=[r["utility_oof"] for r in oof], beneficial_flags=flags)
+            tau = picked.tau_u
+        except Exception as exc:          # one-class inner labels: no threshold can be fitted
+            log.info("nested fold %s: no threshold (%s); deciding CREATE", held_out, exc)
+            tau = float("inf")
+        features, _ = SupervisionSet(examples=test).tensors(chosen["normalizer"], run_mode, OUTCOME_HEADS)
+        with torch.no_grad():
+            utility = chosen["model"].utility(features).tolist()
+        for task in sorted({e.task_id for e in test}):
+            items = [(e, u) for e, u in zip(test, utility) if e.task_id == task]
+            best, best_u = max(items, key=lambda t: (t[1], t[0].candidate_id))
+            fuse = best_u >= tau
+            any_beneficial = any(e.beneficial for e, _ in items)
+            correct = (fuse and best.beneficial) or (not fuse and not any_beneficial)
+            rows.append({"held_out_group": held_out, "task_id": task, "selected_model": chosen["name"],
+                         "tau_u": tau, "best_host": best.candidate_id, "best_utility": best_u,
+                         "decision": f"FUSE:{best.candidate_id}" if fuse else "CREATE",
+                         "beneficial_hosts": sorted(e.candidate_id for e, _ in items if e.beneficial),
+                         "correct": correct})
+    n = len(rows)
+    return {"holdout": holdout.mode, "n_decisions": n,
+            "thresholded_decision_accuracy": (sum(r["correct"] for r in rows) / n) if n else None,
+            "fuse_rate": (sum(r["decision"] != "CREATE" for r in rows) / n) if n else None,
+            "tasks_with_a_beneficial_host": sum(bool(r["beneficial_hosts"]) for r in rows),
+            "decisions": rows}

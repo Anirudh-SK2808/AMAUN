@@ -57,9 +57,20 @@ class Quantization(str, enum.Enum):
         return self is not Quantization.NONE
 
 
+#: Backbone loader classes (``BackboneSpec.loader``).
+LOADERS = ("causal_lm", "image_text_to_text")
+#: Tiny in-process architectures of the dummy tier (``BackboneSpec.dummy_architecture``);
+#: ``None`` is the original tiny Qwen2.
+DUMMY_ARCHITECTURES_AVAILABLE = (None, "gemma4", "mistral3")
+
+
 @dataclass(frozen=True)
 class BackboneSpec:
-    """Everything backbone-specific, resolved from ``run_mode`` and nothing else."""
+    """Everything backbone-specific, resolved from the registry entry a run selects.
+
+    A run selects an entry with ``model.backbone``; without it, the run mode's default entry
+    (``RUN_MODE_DEFAULT_BACKBONE``) is used, exactly as before multi-backbone support (D-031).
+    """
 
     model_id: str | None  # None => built locally (dummy tier)
     dtype: str
@@ -73,22 +84,98 @@ class BackboneSpec:
     # pinned once chosen).  ``None`` means "not pinned": either the tier builds its backbone
     # locally (dummy) or the checkpoint has not yet been fetched on this host.
     revision: str | None = None
+    # ---- multi-backbone fields (D-031).  Their defaults describe the original Qwen2 entries,
+    # and fields at their default are left out of the config hash, so every pre-D-031 config
+    # keeps its hash (FR-B1).
+    name: str = ""
+    loader: str = "causal_lm"
+    # Regex prefix of the decoder in a multimodal checkpoint (``model.language_model``): LoRA is
+    # injected only below it, so vision/audio towers stay unadapted.  ``None`` = whole model.
+    lora_scope: str | None = None
+    # Extra keyword arguments for ``tokenizer.apply_chat_template`` (e.g. enable_thinking=False).
+    chat_template_kwargs: tuple[tuple[str, Any], ...] = ()
+    # Substrings whose presence in a rendered prompt means thinking mode is on (an error).
+    thinking_markers: tuple[str, ...] = ()
+    dummy_architecture: str | None = None
+
+    def template_kwargs(self) -> dict[str, Any]:
+        return dict(self.chat_template_kwargs)
+
+    def hash_view(self) -> dict[str, Any]:
+        """The spec as it enters the config hash: legacy fields, plus multi-backbone fields
+        only where they differ from their defaults.  ``name`` is a label, not an identity
+        (the checkpoint is identified by model id and revision), so it never enters."""
+        view = {**asdict(self), "quantization": self.quantization.value}
+        view.pop("name", None)
+        for key, default in _MULTI_BACKBONE_DEFAULTS.items():
+            if view.get(key) == default:
+                view.pop(key, None)
+        return view
 
 
-# The one and only checkpoint table (idea.md S0.1 BACKBONE_REGISTRY).
-BACKBONE_REGISTRY: dict[RunMode, BackboneSpec] = {
-    RunMode.DUMMY: BackboneSpec(
-        model_id=None,
-        dtype="float32",
-        max_seq_len=128,
-        attn_implementation="eager",
-        quantization=Quantization.NONE,
-        device_preference=("cpu",),
-        is_reportable=False,
+_MULTI_BACKBONE_DEFAULTS: dict[str, Any] = {
+    "loader": "causal_lm",
+    "lora_scope": None,
+    "chat_template_kwargs": (),
+    "thinking_markers": (),
+    "dummy_architecture": None,
+}
+
+
+class _BackboneRegistry(dict):
+    """Backbone entries by name.  Indexing with a :class:`RunMode` returns that mode's default
+    entry, so code and tests written before D-031 keep working unchanged."""
+
+    def _key(self, key: Any) -> Any:
+        return RUN_MODE_DEFAULT_BACKBONE[key] if isinstance(key, RunMode) else key
+
+    def __getitem__(self, key: Any) -> BackboneSpec:
+        return super().__getitem__(self._key(key))
+
+    def __contains__(self, key: Any) -> bool:
+        return super().__contains__(self._key(key))
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return super().get(self._key(key), default)
+
+
+_DUMMY_BASE = dict(
+    model_id=None,
+    dtype="float32",
+    max_seq_len=128,
+    attn_implementation="eager",
+    quantization=Quantization.NONE,
+    device_preference=("cpu",),
+    is_reportable=False,
+    revision=None,  # nothing is downloaded: the tier has no upstream checkpoint to pin.
+)
+_MULTIMODAL_DECODER = "model.language_model"
+
+# The one and only checkpoint table (idea.md S0.1 BACKBONE_REGISTRY), keyed by backbone name.
+BACKBONE_REGISTRY: _BackboneRegistry = _BackboneRegistry({
+    "dummy-qwen2": BackboneSpec(
+        **_DUMMY_BASE,
         notes="Tiny randomly-initialised Qwen2 built in-process. Offline. Never reportable.",
-        revision=None,  # nothing is downloaded: the tier has no upstream checkpoint to pin.
+        name="dummy-qwen2",
     ),
-    RunMode.LOCAL_SMOKE: BackboneSpec(
+    "dummy-gemma4": BackboneSpec(
+        **_DUMMY_BASE,
+        notes="Tiny randomly-initialised Gemma 4 (multimodal wrapper, sliding/global layers, "
+              "KV sharing) built in-process. Offline. Never reportable.",
+        name="dummy-gemma4",
+        lora_scope=_MULTIMODAL_DECODER,
+        dummy_architecture="gemma4",
+    ),
+    "dummy-mistral3": BackboneSpec(
+        **_DUMMY_BASE,
+        notes="Tiny randomly-initialised Mistral 3 (multimodal wrapper with a Pixtral vision "
+              "tower) built in-process. Offline. Never reportable.",
+        name="dummy-mistral3",
+        lora_scope=_MULTIMODAL_DECODER,
+        dummy_architecture="mistral3",
+    ),
+    "qwen2.5-1.5b-instruct": BackboneSpec(
+        name="qwen2.5-1.5b-instruct",
         model_id="Qwen/Qwen2.5-1.5B-Instruct",
         dtype="bfloat16",
         max_seq_len=1024,
@@ -103,7 +190,8 @@ BACKBONE_REGISTRY: dict[RunMode, BackboneSpec] = {
         # silently different checkpoint (FR-1.4).
         revision="989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
     ),
-    RunMode.ACTUAL: BackboneSpec(
+    "qwen2.5-7b-instruct": BackboneSpec(
+        name="qwen2.5-7b-instruct",
         model_id="Qwen/Qwen2.5-7B-Instruct",
         dtype="bfloat16",
         max_seq_len=2048,
@@ -116,7 +204,71 @@ BACKBONE_REGISTRY: dict[RunMode, BackboneSpec] = {
         # non-CUDA host, so pinning a sha here would record a value nobody measured (D-001).
         revision=None,
     ),
+    # ---- Study 2 backbones (D-031).  bf16, no quantisation, the same max_seq_len as the
+    # Qwen2.5-1.5B entry so every backbone sees identically truncated inputs.  Revisions are
+    # pinned from scripts/fetch_backbone.py on the H100 host before Study 2 starts; until then
+    # an ``actual`` run refuses them (FR-B3).
+    "gemma-4-e4b-it": BackboneSpec(
+        name="gemma-4-e4b-it",
+        model_id="google/gemma-4-E4B-it",
+        dtype="bfloat16",
+        max_seq_len=1024,
+        attn_implementation="sdpa",
+        quantization=Quantization.NONE,
+        device_preference=("cuda",),
+        is_reportable=True,
+        notes="Gemma 4 E4B, instruction-tuned, text only (vision/audio towers loaded, frozen, "
+              "unadapted). Thinking off. AutoModelForCausalLM maps gemma4 to "
+              "Gemma4ForConditionalGeneration.",
+        revision=None,
+        loader="causal_lm",
+        lora_scope=_MULTIMODAL_DECODER,
+        chat_template_kwargs=(("enable_thinking", False),),
+        thinking_markers=("<|think|>", "<|channel>thought"),
+    ),
+    "ministral-3-8b-instruct": BackboneSpec(
+        name="ministral-3-8b-instruct",
+        model_id="mistralai/Ministral-3-8B-Instruct-2512-BF16",
+        dtype="bfloat16",
+        max_seq_len=1024,
+        attn_implementation="sdpa",
+        quantization=Quantization.NONE,
+        device_preference=("cuda",),
+        is_reportable=True,
+        notes="Ministral 3 8B Instruct, BF16 release (the main Instruct repo is FP8), text only "
+              "(Pixtral vision tower loaded, frozen, unadapted). No thinking mode.",
+        revision=None,
+        loader="image_text_to_text",
+        lora_scope=_MULTIMODAL_DECODER,
+        thinking_markers=("[THINK]",),
+    ),
+})
+
+#: The entry a run mode uses when ``model.backbone`` is absent (the pre-D-031 behaviour).
+RUN_MODE_DEFAULT_BACKBONE: dict[RunMode, str] = {
+    RunMode.DUMMY: "dummy-qwen2",
+    RunMode.LOCAL_SMOKE: "qwen2.5-1.5b-instruct",
+    RunMode.ACTUAL: "qwen2.5-7b-instruct",
 }
+
+
+def backbone_for(mode: RunMode, name: str | None) -> BackboneSpec:
+    """The registry entry for ``name`` (or the mode's default), checked against the mode."""
+    key = name or RUN_MODE_DEFAULT_BACKBONE[mode]
+    if key not in BACKBONE_REGISTRY:
+        raise ConfigError(f"model.backbone '{key}' is not in BACKBONE_REGISTRY; known: "
+                          + ", ".join(sorted(dict.keys(BACKBONE_REGISTRY))))
+    spec = BACKBONE_REGISTRY[key]
+    is_dummy_entry = spec.model_id is None
+    if (mode is RunMode.DUMMY) != is_dummy_entry:
+        raise ConfigError(
+            f"model.backbone '{key}' cannot run in run_mode={mode.value}: in-process dummy "
+            f"backbones run only in the dummy tier, and checkpoints only outside it")
+    if spec.loader not in LOADERS:
+        raise ConfigError(f"backbone '{key}' has unknown loader '{spec.loader}'")
+    if spec.dummy_architecture not in DUMMY_ARCHITECTURES_AVAILABLE:
+        raise ConfigError(f"backbone '{key}' has unknown dummy architecture '{spec.dummy_architecture}'")
+    return spec
 
 
 # --------------------------------------------------------------------------------------
@@ -181,7 +333,7 @@ class ResolvedConfig:
         """Stable sha256 over the canonical form of the resolved configuration."""
         payload = {
             "run_mode": self.run_mode.value,
-            "backbone": {**asdict(self.backbone), "quantization": self.backbone.quantization.value},
+            "backbone": self.backbone.hash_view(),
             "experiment_id": self.experiment_id,
             "seed": self.seed,
             "raw": self.raw,
@@ -307,13 +459,14 @@ def resolve(
     mode = RunMode(mode_value) if not isinstance(mode_value, RunMode) else mode_value
     raw["run_mode"] = mode.value
 
-    spec = BACKBONE_REGISTRY[mode]
-
     # Per-run-mode overlay: allows local_smoke to use smaller volumes without duplicating
     # the whole tree, while keeping every value visible in config_used.json.
     overlays = raw.get("run_mode_overrides") or {}
     if mode.value in overlays:
         raw = _deep_merge(raw, overlays[mode.value])
+
+    # The backbone entry: ``model.backbone`` if set (after the overlay), else the mode's default.
+    spec = backbone_for(mode, (raw.get("model") or {}).get("backbone"))
 
     exp_id = experiment_id or raw.get("experiment_id")
     if not exp_id:

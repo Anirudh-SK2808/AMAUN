@@ -13,8 +13,9 @@ Thin, explicit layer over PEFT.  Two responsibilities matter scientifically:
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import torch
 
@@ -72,6 +73,22 @@ class LoRASpec:
         }
 
 
+#: Attribute the backbone loader sets on a model from its registry entry (FR-B6).
+LORA_SCOPE_ATTR = "_amaun_lora_scope"
+
+
+def lora_scope_of(model: Any) -> str | None:
+    """The registry's LoRA scope recorded on ``model`` by the loader (``None`` = whole model)."""
+    return getattr(model, LORA_SCOPE_ATTR, None)
+
+
+def scoped_target_pattern(scope: str, names: Sequence[str]) -> str:
+    """A PEFT ``target_modules`` regex: the given leaf names, only in decoder layers below
+    ``scope`` (PEFT full-matches it against each module's path in the base model)."""
+    leaves = "|".join(re.escape(name) for name in names)
+    return rf"{re.escape(scope)}\.layers\.\d+\.(?:.+\.)?(?:{leaves})"
+
+
 def _normalise_key(module_name: str) -> str:
     """Strip PEFT wrapper prefixes so keys are stable base-module paths.
 
@@ -96,17 +113,27 @@ def inject_lora(model: Any, spec: LoRASpec, *, adapter_name: str = "default") ->
     """
     from peft import LoraConfig, get_peft_model
 
+    scope = lora_scope_of(model)
     config = LoraConfig(
         r=spec.r,
         lora_alpha=spec.alpha,
         lora_dropout=spec.dropout,
-        target_modules=list(spec.target_modules),
+        target_modules=scoped_target_pattern(scope, spec.target_modules) if scope else list(spec.target_modules),
         bias=spec.bias,
         task_type=spec.task_type,
     )
     peft_model = get_peft_model(model, config, adapter_name=adapter_name)
     # PEFT is supposed to freeze the base model; verify rather than trust (I1.3).
     assert_backbone_frozen(peft_model)
+    # FR-B6: with a scope, every adapted module must lie under it (towers stay unadapted).
+    adapted = [key for key, _ in iter_lora_modules(peft_model, adapter_name)]
+    if scope:
+        outside = [key for key in adapted if not key.startswith(scope + ".")]
+        if outside:
+            raise AdapterError(f"LoRA adapted {len(outside)} module(s) outside the scope '{scope}', "
+                               f"e.g. {outside[0]}")
+    peft_model._amaun_adapted_modules = len(adapted)
+    log.info("LoRA adapted %d modules%s", len(adapted), f" under '{scope}'" if scope else "")
     trainable = sum(p.numel() for p in peft_model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in peft_model.parameters())
     log.info(

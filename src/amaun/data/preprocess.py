@@ -43,21 +43,49 @@ def _encode(tokenizer: Any, text: str) -> list[int]:
     return list(ids)
 
 
+#: Attributes the backbone loader sets on a tokenizer from its registry entry (D-031, FR-B8).
+TEMPLATE_KWARGS_ATTR = "_amaun_chat_template_kwargs"
+THINKING_MARKERS_ATTR = "_amaun_thinking_markers"
+
+
+def configure_chat_template(tokenizer: Any, template_kwargs: dict[str, Any],
+                            thinking_markers: Sequence[str]) -> None:
+    """Record a backbone's chat-template arguments and thinking markers on its tokenizer."""
+    setattr(tokenizer, TEMPLATE_KWARGS_ATTR, dict(template_kwargs))
+    setattr(tokenizer, THINKING_MARKERS_ATTR, tuple(thinking_markers))
+
+
 def build_chat_prompt(tokenizer: Any, prompt: str) -> str:
     """Format a prompt with the backbone's chat template where one exists.
 
     Instruct-tuned backbones expect their own template; ignoring it would systematically
-    handicap every arm, including the baselines.
+    handicap every arm, including the baselines.  A tokenizer configured from a registry entry
+    (:func:`configure_chat_template`) gets that entry's template arguments (thinking off), a
+    template failure is raised rather than silently dropping the template, and a rendered prompt
+    that contains a thinking marker is an error (FR-B8).
     """
+    configured = hasattr(tokenizer, TEMPLATE_KWARGS_ATTR)
     if hasattr(tokenizer, "apply_chat_template"):
+        kwargs = dict(getattr(tokenizer, TEMPLATE_KWARGS_ATTR, {}))
         try:
-            return tokenizer.apply_chat_template(
+            rendered = tokenizer.apply_chat_template(
                 [{"role": "user", "content": prompt}],
                 tokenize=False,
                 add_generation_prompt=True,
+                **kwargs,
             )
         except Exception:  # pragma: no cover - templates vary
-            pass
+            if configured:
+                raise
+            return prompt
+        for marker in getattr(tokenizer, THINKING_MARKERS_ATTR, ()):
+            if marker in rendered:
+                from amaun.errors import ConfigError
+
+                raise ConfigError(
+                    f"the rendered chat prompt contains the thinking marker {marker!r}: thinking "
+                    f"mode must be off for every backbone (D-031)")
+        return rendered
     return prompt
 
 

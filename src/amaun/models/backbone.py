@@ -52,6 +52,44 @@ DUMMY_ARCHITECTURE = {
     "tie_word_embeddings": False,
 }
 
+# Tiny versions of the Study 2 architectures (D-031), with the structural features the pipeline
+# must handle: a multimodal wrapper whose decoder sits under ``model.language_model``; for Gemma 4,
+# sliding and global layers with different head dims and KV sharing in the last layers (those
+# layers have no k_proj / v_proj); for Mistral 3, a Pixtral vision tower whose modules carry the
+# same names as the decoder's.  Test-fixture values, like DUMMY_ARCHITECTURE.
+DUMMY_ARCHITECTURES: dict[str, dict[str, Any]] = {
+    "gemma4": {
+        "text": {
+            "vocab_size": 512, "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 6,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+            "layer_types": ["sliding_attention", "sliding_attention", "full_attention",
+                            "sliding_attention", "sliding_attention", "full_attention"],
+            "num_kv_shared_layers": 2, "sliding_window": 16, "hidden_size_per_layer_input": 8,
+            "vocab_size_per_layer_input": 512, "max_position_embeddings": 256,
+            "tie_word_embeddings": True,
+        },
+        "global_head_dim": 32,
+        "vision": {"hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1,
+                   "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 16},
+        "audio": {"hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1,
+                  "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 16},
+    },
+    "mistral3": {
+        "text": {
+            "vocab_size": 512, "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+            "max_position_embeddings": 256, "tie_word_embeddings": False,
+            # YaRN like the real checkpoint, with original x factor = max positions.
+            "rope_parameters": {"rope_type": "yarn", "type": "yarn", "rope_theta": 1000000.0,
+                                "factor": 16.0, "original_max_position_embeddings": 16,
+                                "max_position_embeddings": 256, "beta_fast": 32.0, "beta_slow": 1.0,
+                                "mscale_all_dim": 1.0, "mscale": 1.0, "llama_4_scaling_beta": 0.1},
+        },
+        "vision": {"hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1,
+                   "num_attention_heads": 2, "head_dim": 16, "image_size": 28, "patch_size": 14},
+    },
+}
+
 
 @dataclass
 class LoadedBackbone:
@@ -66,12 +104,23 @@ class LoadedBackbone:
     frozen_parameter_count: int
 
     @property
+    def text_config(self) -> Any:
+        """The decoder's config: multimodal checkpoints keep it in ``config.text_config``."""
+        return text_config_of(self.model)
+
+    @property
     def num_layers(self) -> int:
-        return int(self.model.config.num_hidden_layers)
+        return int(self.text_config.num_hidden_layers)
 
     @property
     def hidden_size(self) -> int:
-        return int(self.model.config.hidden_size)
+        return int(self.text_config.hidden_size)
+
+
+def text_config_of(model: Any) -> Any:
+    config = model.config
+    getter = getattr(config, "get_text_config", None)
+    return getter() if callable(getter) else config
 
 
 # --------------------------------------------------------------------------------------
@@ -198,12 +247,17 @@ def assert_fingerprint_unchanged(model: Any, expected: str, *, phase: str = "") 
 
 
 def _build_dummy(spec: BackboneSpec, device: str) -> tuple[Any, Any]:
-    """Construct a tiny randomly-initialised Qwen2 and a matching byte-level tokenizer.
+    """Construct a tiny randomly-initialised model and a matching byte-level tokenizer.
 
     Entirely offline and in-process: no ``from_pretrained``, no network, no cache.  This is
     what lets ``pytest`` exercise the real code paths (PEFT injection, fusion, KD,
     aggregation) in seconds, which idea.md S14 requires before any expensive run.
+    ``spec.dummy_architecture`` picks the architecture (``None`` = the original Qwen2).
     """
+    if spec.dummy_architecture == "gemma4":
+        return _build_dummy_gemma4(spec, device)
+    if spec.dummy_architecture == "mistral3":
+        return _build_dummy_mistral3(spec, device)
     from transformers import Qwen2Config, Qwen2ForCausalLM
 
     config = Qwen2Config(
@@ -217,6 +271,50 @@ def _build_dummy(spec: BackboneSpec, device: str) -> tuple[Any, Any]:
     model = Qwen2ForCausalLM(config).to(_DTYPES[spec.dtype]).to(device)
     tokenizer = _DummyTokenizer(vocab_size=DUMMY_ARCHITECTURE["vocab_size"])
     return model, tokenizer
+
+
+_DUMMY_SPECIAL_TOKENS = dict(bos_token_id=1, eos_token_id=2, pad_token_id=0)
+
+
+def _shrink(sub_config: Any, values: dict[str, Any]) -> None:
+    for key, value in values.items():
+        if hasattr(sub_config, key):
+            setattr(sub_config, key, value)
+
+
+def _build_dummy_gemma4(spec: BackboneSpec, device: str) -> tuple[Any, Any]:
+    from transformers import Gemma4Config, Gemma4ForConditionalGeneration, Gemma4TextConfig
+
+    arch = DUMMY_ARCHITECTURES["gemma4"]
+    text = Gemma4TextConfig(**arch["text"], attn_implementation=spec.attn_implementation,
+                            **_DUMMY_SPECIAL_TOKENS)
+    if hasattr(text, "global_head_dim"):
+        text.global_head_dim = arch["global_head_dim"]
+    config = Gemma4Config()
+    config.text_config = text
+    _shrink(config.vision_config, arch["vision"])
+    if getattr(config, "audio_config", None) is not None:
+        _shrink(config.audio_config, arch["audio"])
+    for key, value in _DUMMY_SPECIAL_TOKENS.items():
+        setattr(config, key, value)
+    torch.manual_seed(0)  # the dummy backbone must be identical across processes
+    model = Gemma4ForConditionalGeneration(config).to(_DTYPES[spec.dtype]).to(device)
+    return model, _DummyTokenizer(vocab_size=arch["text"]["vocab_size"])
+
+
+def _build_dummy_mistral3(spec: BackboneSpec, device: str) -> tuple[Any, Any]:
+    from transformers import Ministral3Config, Mistral3Config, Mistral3ForConditionalGeneration
+
+    arch = DUMMY_ARCHITECTURES["mistral3"]
+    config = Mistral3Config()
+    config.text_config = Ministral3Config(**arch["text"], attn_implementation=spec.attn_implementation,
+                                          **_DUMMY_SPECIAL_TOKENS)
+    _shrink(config.vision_config, arch["vision"])
+    for key, value in _DUMMY_SPECIAL_TOKENS.items():
+        setattr(config, key, value)
+    torch.manual_seed(0)
+    model = Mistral3ForConditionalGeneration(config).to(_DTYPES[spec.dtype]).to(device)
+    return model, _DummyTokenizer(vocab_size=arch["text"]["vocab_size"])
 
 
 class _DummyTokenizer:
@@ -293,7 +391,7 @@ def _load_pretrained(
     ``revision`` from :class:`BackboneSpec`, so the *exact* checkpoint a run used is recorded in
     ``config_used.json`` rather than being whatever ``main`` happened to point at.
     """
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
 
     if spec.model_id is None:
         raise ConfigError("model_id is None for a non-dummy run mode")
@@ -324,7 +422,9 @@ def _load_pretrained(
         spec.model_id, spec.revision, spec.dtype, spec.quantization.value,
         cache_dir, local_files_only,
     )
-    model = AutoModelForCausalLM.from_pretrained(spec.model_id, **kwargs)
+    # Never trust_remote_code: every Study 2 backbone has a native transformers class (FR-B4).
+    loader = {"causal_lm": AutoModelForCausalLM, "image_text_to_text": AutoModelForImageTextToText}[spec.loader]
+    model = loader.from_pretrained(spec.model_id, **kwargs)
     if spec.quantization is Quantization.NONE:
         model = model.to(device)
     tokenizer = AutoTokenizer.from_pretrained(
@@ -387,6 +487,11 @@ class BackboneCache:
 
 def _load(cfg: ResolvedConfig) -> LoadedBackbone:
     spec = cfg.backbone
+    if cfg.run_mode is RunMode.ACTUAL and spec.revision is None:
+        raise ConfigError(
+            f"run_mode=actual refuses backbone '{spec.name or spec.model_id}' with no pinned "
+            f"revision: run scripts/fetch_backbone.py, record the sha in BACKBONE_REGISTRY and "
+            f"re-run (FR-B3, D-001)")
     if cfg.run_mode is RunMode.DUMMY:
         model, tokenizer = _build_dummy(spec, cfg.device)
     else:
@@ -396,6 +501,14 @@ def _load(cfg: ResolvedConfig) -> LoadedBackbone:
             cache_dir=cfg.get("model.cache_dir", None),
             local_files_only=bool(cfg.get("model.local_files_only", False)),
         )
+
+    # Registry-driven settings travel with the objects every caller already holds (FR-B6,
+    # FR-B8): the LoRA scope on the model, the chat-template arguments on the tokenizer.
+    from amaun.data.preprocess import configure_chat_template
+
+    model._amaun_lora_scope = spec.lora_scope
+    model._amaun_backbone_name = spec.name
+    configure_chat_template(tokenizer, spec.template_kwargs(), spec.thinking_markers)
 
     frozen = freeze_backbone(model)
     assert_backbone_frozen(model, allow=set())  # nothing may be trainable yet

@@ -846,6 +846,179 @@ reported in `docs/l4_full_study_ablations.md`, separately from the run's verdict
 
 ---
 
+## D-031 — Study 2: scope of the revision study for Results in Engineering
+
+**Status:** `PROVISIONAL` 2026-12-16 (user decisions; recorded before any Study 2 code, run or
+measurement exists). Becomes `RESOLVED` when the full Study 2 design, including the task pool and
+the scoring path, is registered before Study 2 reads any TEST row.
+
+**Why.** The reviews of RINENG-D-26-27171 (R1, R3) object that the learned utility never ranked a
+fusion above τu, that the evaluation has one backbone and four eligible tasks, and that
+multi-client federated results are missing. Study 1 (`l4_full_study`) is kept; a new, pre-registered
+**Study 2** on 2 × H100 provides the evidence. The manuscript is rewritten once, after Study 2.
+Plan: `docs/rineng_revision_plan.md`.
+
+**Decided.**
+
+- **Backbones:** `Qwen/Qwen2.5-1.5B-Instruct`, `google/gemma-4-E4B-it`,
+  `mistralai/Ministral-3-8B-Instruct-2512-BF16`; instruction-tuned, thinking off, greedy, bf16,
+  frozen, text only; revisions pinned before Study 2 starts.
+- **Seeds:** 3 per backbone (9 full study runs).
+- **Tasks:** 12 seed tasks (≥ 2 per family) and 12 held-out tasks never read on TEST, in three
+  strata (near-domain shift, look-alike with different semantics, unrelated).
+- **Combinations:** all ordered seed pairs measured as supervision merges, plus pairs with an
+  already-fused host; FUSE into every seed measured for every held-out task.
+- **Baselines:** O-LoRA, InfLoRA, SAPT in the shared trainer and evaluator, plus Study 1's policies.
+- **Streams:** one random arrival order per seed, plus "related first" and "unrelated first" on
+  seed 1; every policy and baseline on each.
+- **Federated:** 4–8 simulated clients, Dirichlet task split, Qwen2.5-1.5B, 3 seeds (resolves the
+  scope of D-011; the partition parameters are registered with the design).
+- **Speed-up:** H100 settings and vLLM multi-adapter scoring, accepted only after matching the
+  Hugging Face `generate` path on a validation sample; one scoring path for every policy.
+- **Fallback, fixed now:** if the measured projection exceeds the available GPU time, the full FUSE
+  grid runs on seed 1 of each backbone and the top-4 candidates plus every policy's choice on seeds
+  2–3; nothing else is cut.
+- **Method changes** to be specified and registered before the matching phase: BACKBONE held to the
+  CREATE tolerance; cost in bytes; compression and cap-aware decisions; larger reuse probes with a
+  defined tie-break; both-role nested utility CV.
+
+**Not decided here.** The exact task pool and dataset revisions, the partition parameters, the
+scoring path's validation threshold, and the specs of each method change; each gets its own entry
+before use.
+
+---
+
+## D-032 — Study 2 design as implemented (proposed for registration)
+
+**Status:** `PROVISIONAL` 2026-12-16 (written with the code, before any Study 2 run or measurement;
+for the authors to review and mark `RESOLVED` before Study 2 reads any TEST row). Config:
+`configs/experiments/study2.yaml`. Specs: `specs/rineng_study2/`, `specs/rineng_study2_backbones/`.
+
+**Task pool (C9).** Seeds (12): sum, xsum, qa, qa-B, domain, sentiment, sentiment-B, instr,
+longform, dialog, ner, topic (AG News). Held-out (12), strata fixed by design: near-domain shift —
+yelp, rotten, adv_qa, billsum, fewnerd; look-alike with different semantics — irony, hate, squad_v2,
+dbpedia; unrelated — gsm8k, nli, boolq. Every revision is a `main` commit resolved 2026-12-16
+(`scripts/verify_tasks.py`); all parquet, none gated. Multi-News and WNUT-17 were dropped (no
+usable parquet; the viewer returns 501) in favour of BillSum (CC0) and Few-NERD coarse types.
+Small upstream splits use exact counts (irony 2 062/400/400, GSM8K 5 973/750/750). TEST from
+upstream validation where test labels are missing or empty (adv_qa, squad_v2, boolq). New: row
+adapter options `empty_list_target` (squad_v2 → "unanswerable"), `skip_labels` (SNLI −1),
+`scheme: io` (Few-NERD); metric `numeric_match` (GSM8K final number); task types
+`text_classification`, `math_reasoning`.
+
+**Criteria (C2).** Primary 0.98 / 1 % unchanged. Cost ranked by stored bytes, then training time.
+Phase 2 eligibility requires a byte-saving fused adapter (`refactorize_svd` to rank r); the lossless
+configs are still measured and reported. Secondary margins 0.95 / 2 % and 0.99 / 0.5 %. Phase 5 cap
+= 12 (the seeds).
+
+**Decision order (C1).** `amaun_v2`: gate before training → temporary adapter → BACKBONE only if the
+backbone's SUPPORT score reaches 0.98 × the temporary adapter's (sign-safe bar) → FUSE if U ≥ τu →
+CREATE. Training before a BACKBONE/REUSE decision is charged to the policy, and such a decision is
+correct only if its cost including that training does not exceed the oracle's.
+
+**Cap-aware choice (C3).** At the cap `amaun_v2` takes the smallest predicted worst-task degradation
+among BACKBONE (`1 − probe(backbone)/probe(temp)`), FUSE into the best host (`max(1 − r̂, f̂)`) and
+COMPRESS the best stored ordered pair (Eq. 17, same measure) then CREATE; ties → BACKBONE, then FUSE.
+Baseline rule `compress_val`: measure on VALIDATION the top-3 FUSE hosts (probe-loss gain), the 3 most
+similar stored pairs (task-embedding distance) and BACKBONE; take the highest minimum relative score
+over affected tasks. Compression fuses j into i with j's first task as the CE task and KD on i.
+
+**Reuse gate (C4).** 64 SUPPORT probes; equal predicted gaps broken by smaller d_task_sq, then id;
+K = 20 draws of 64 rows from a fixed pool of the first 256 SUPPORT rows.
+
+**Utility CV (C5).** Both-role holdout with duplicate groups; model family, λ / epochs and τu chosen
+inside each outer fold for the reported thresholded accuracy; the final model is fitted on all pairs
+by the D-029 rule. 30 fused-host supervision pairs per run, triples drawn with seed
+`seed · 7919 + 31`.
+
+**Streams.** 24 tasks; orders: one random per seed, `related_first` and `unrelated_first` on seed
+1234 (blocks of mutually related tasks in config order); caps none and 8; policies amaun_v2, amaun,
+always_separate, probe_rule, fixed_rule, compress_val (cap only).
+
+**Baselines (C7).** Same data, steps, optimiser, schedule, rank and evaluator as AMAUN adapters.
+O-LoRA λ_orth 0.5, no L2; InfLoRA 512 sampled input tokens per module from 8 TRAIN batches, GPM
+energy 0.95, basis ≤ 90 % of d_in, only B trained; SAPT key dim 64, router lr 1e-3, 8 pseudo-inputs
+per task generated by the frozen backbone from the task's own instruction (top-p 0.95, 64 tokens),
+50 reflection steps aligning router weights by KL. Inference without task identity (stated).
+
+**Federated (C8).** Qwen2.5-1.5B only; 4 and 8 clients; Dirichlet α 0.1 and 1.0 over each task's TRAIN
+rows; 13 tasks; a client works on a task with ≥ 300 rows; rounds every 2 arrival steps; arms gated
+(`svd_refactor_fedavg`, rank r), FedAvg-LoRA (A and B averaged separately, as FedIT — an external
+baseline, not an AMAUN option, so idea.md S16.3 is not breached), none. SUPPORT and VALIDATION are
+shared development sets; fusion's CE term reads the client's rows only.
+
+**H100 settings and scoring (C6).** Batch 16 × 1 (same effective batch as Study 1), no gradient
+checkpointing, generation batch 8 on the HF path. vLLM 0.35.0 in its own environment; adopted per
+backbone only if `scripts/validate_vllm_scoring.py` passes. The rule first written here (|score
+difference| ≤ 0.01 and ≥ 95 % identical predictions on 100 VALIDATION examples per (task, adapter))
+was replaced on 2026-12-16 by the noise-referenced rule below, before any Study 2 run.
+
+**Decoding on both paths (C6, added 2026-12-16).** Generation stops on the tokenizer's EOS followed by
+every EOS id in the checkpoint's `generation_config` (`amaun.models.generation.stop_token_ids`). Gemma 4
+E4B's tokenizer EOS is 1 but its generation_config ends turns on `[1, 106, 50]`: stopping on 1 alone
+would let the untrained backbone run past its answer to the token cap and depress every BACKBONE
+score. Qwen2.5 gains 151643 next to 151645; Ministral 3 and the dummy backbones are unchanged (one id).
+Training targets still end with the tokenizer's EOS. The vLLM server runs with
+`--generation-config vllm` and each request sends every field the HF path sets (greedy, top-p 1,
+top-k off, `repetition_penalty` from the config): Qwen2.5's checkpoint default 1.1 would otherwise
+apply on the vLLM path only. Each adapter checked must also change some HF prediction from the
+backbone's on at least one task (otherwise an ignored adapter would agree trivially; checked per
+adapter, since a small adapter may flip no label of a 4-token task); before training, two seeded
+random adapters (ranks r and 2r, ‖ΔW‖ = 0.02 ‖W‖ per layer) stand in.
+
+**The HF path's own noise floor (C6, measured 2026-12-16; rule adopted the same day).** Qwen2.5-1.5B
+failed the first thresholds (sum 35–42 % identical, gsm8k 38–48 %, gsm8k score diff up to 0.04 at n = 100). To
+see whether that is vLLM or bf16 greedy decoding itself, the backbone was scored on the same
+VALIDATION examples by HF at batch 8 (the registered path), HF at batch 1 and vLLM (gsm8k n = 300,
+the others n = 100):
+
+| Task | HF b8 vs vLLM: identical / score diff | HF b8 vs HF b1: identical / score diff |
+|---|---|---|
+| sentiment | 0.98 / 0.000 | 0.99 / 0.000 |
+| qa | 0.97 / −0.000 | 0.95 / +0.007 |
+| sum | 0.40 / +0.001 | 0.39 / +0.002 |
+| gsm8k | 0.42 / +0.020 (14 flips, 10:4, sign test p = 0.18) | 0.41 / +0.023 (19 flips, 13:6, p = 0.17) |
+
+HF disagrees with itself across batch sizes as much as it disagrees with vLLM: once one token flips,
+a long greedy output differs from there on. No engine change can meet ≥ 95 % identical on long
+outputs, and HF itself misses |diff| ≤ 0.01 on gsm8k. The registered thresholds are therefore
+mis-calibrated; vLLM shows no systematic direction. Neither engine is run-to-run exact either (HF b8:
+the last partial batch pads differently; vLLM: batch composition varies with concurrent requests).
+**Adopted by the authors (2026-12-16; set after seeing the Qwen VALIDATION data above, before any
+Study 2 run or TEST read; `evaluation.vllm.validation`):** a row passes when vLLM is no further from HF b8 than HF b1 is, measured
+per task on the backbone with the same examples: identical(vLLM, HF b8) ≥ identical(HF b1, HF b8) −
+0.05; |score(vLLM) − score(HF b8)| ≤ |score(HF b1) − score(HF b8)| + 0.01; and, for 0/1 metrics, an
+exact two-sided sign test on the vLLM/HF b8 discordant pairs gives p ≥ 0.05. gsm8k is checked at
+n = 300 for every adapter (at n = 100 one example is 0.01). Multiple seeds absorb the random part
+of the disagreement (it is inside the seed-to-seed spread the paired tests use) but not a systematic
+one, which would repeat in every seed; the rule is there for the systematic part (the repetition
+penalty and stop-token faults fixed above were of that kind). Absolute Qwen scores are not compared
+with Study 1's (HF-scored) at finer than the noise floor. Qwen2.5-1.5B passed 12/12 under this rule on
+the test VM (2026-12-17; backbone + synthetic r16/r32 on sentiment, qa, sum, gsm8k): gsm8k gaps 0.020,
+0.013, 0.007 against a floor of 0.023 + 0.01, flips 10:4, 11:15, 9:11 (no common direction); the
+closest row is sum r16 (35 % identical against a floor of 34 %). The backbone rows reuse the passes of
+the noise-floor measurement.
+
+**One engine per comparison: the stream's TEST scores stay on HF (C6, adopted 2026-12-16).** An
+engine offset cancels between arms only if every arm is scored by the same engine. SAPT mixes its
+blocks per input through the router, which a vLLM server (one static adapter per request) cannot
+serve, so SAPT is scored on HF. Every TEST score of Phase 6 -- each policy's arrival, re-evaluation
+and final scores, the zero-shot score behind interval-scale forgetting, and O-LoRA's and InfLoRA's
+-- is therefore scored on HF too (`evaluation.stream_test_backend: hf`); phases 1-5 and every
+VALIDATION/SUPPORT score (all decisions, the gate, the utility targets) use vLLM once validated. The
+engine is part of each measurement's cache key, so a phase-5 vLLM score is never reused in Phase 6,
+and each stream file records `test_scoring`. Federated arms are compared only with each other and
+keep the default engine. Cost: Study 1's stream was cheap (0.31 h) because its scores were cached
+from phases 1 and 5; on HF they are measured again. On the test VM's shared H100 one HF pass over the
+24 stream tasks' TEST sets takes about 35 min for Qwen2.5-1.5B (vLLM about 4 min), and an order needs
+about 9 such passes (each task's own adapter and the backbone, O-LoRA's and InfLoRA's arrival and
+final scores, the fused and compressed adapters) -- about 5 h per order, against about 0.5 h on vLLM,
+so about 24 h more per backbone over its five orders, more on the larger backbones. The day-one
+projection already prices every stream TEST score at the HF path's cost, so the D-031 fallback test
+is unchanged.
+
+---
+
 ## Summary
 
 | ID | Topic | Status | Blocks |
@@ -880,3 +1053,5 @@ reported in `docs/l4_full_study_ablations.md`, separately from the run's verdict
 | D-028 | Phase 4 crash (utility-CV fold split name); run resumed | RESOLVED 2026-10-24 | — |
 | D-029 | revised utility models (small NN / ridge, nested CV, constant features dropped); `amaun_v0` kept | RESOLVED 2026-10-24 | — |
 | D-030 | ablations A1 / A3 / A6 / A7 / A8 / A12 of the finished run, against its measurements | RESOLVED 2026-10-26 | — |
+| D-031 | Study 2 scope for the RINENG revision (3 backbones × 3 seeds, 24 tasks, baselines, federated, speed-up, fallback) | PROVISIONAL 2026-12-16 | Study 2 design registration |
+| D-032 | Study 2 design as implemented: task pool, criteria, amaun_v2, cap-aware rule, gate, CV, streams, baselines, federated, scoring path | PROVISIONAL 2026-12-16 | **registration before any Study 2 TEST read** |

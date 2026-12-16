@@ -46,11 +46,16 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     parser.add_argument("--results-root", default="results")
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument("--config-root", default="configs")
+    parser.add_argument("--backbone", default=None,
+                        help="registry name of the backbone (sets model.backbone; D-031). Default: "
+                             "the config's model.backbone, else the run mode's default")
     return parser
 
 
 def resolve_from_args(args: argparse.Namespace) -> ResolvedConfig:
     raw = load_config(args.config, config_root=args.config_root)
+    if getattr(args, "backbone", None):
+        raw["model"] = {**(raw.get("model") or {}), "backbone": args.backbone}
     cfg = resolve(
         raw, run_mode=args.run_mode, experiment_id=args.experiment_id,
         seed=args.seed, device=args.device,

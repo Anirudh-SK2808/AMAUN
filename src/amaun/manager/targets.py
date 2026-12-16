@@ -51,6 +51,8 @@ class SupervisionExample:
     proxy: bool
     proxy_steps: int | None
     beneficial: bool
+    # C5 (FR-S5.3): the task the candidate (host) adapter serves, for both-role holdout.
+    host_task: str | None = None
 
     def target_vector(self, heads: Sequence[str] = OUTCOME_HEADS) -> list[float]:
         missing = [head for head in heads if head not in self.targets]

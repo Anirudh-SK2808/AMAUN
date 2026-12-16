@@ -84,6 +84,15 @@ def _synthetic_example(spec: TaskSpec, index: int, seed: int, stream_key: str | 
         values = [" ".join(words)]
         lines = [f"{rng.choice(('PER', 'ORG', 'LOC', 'MISC'))}: {words[i]}" for i in picked]
         target = "\n".join(lines) if lines else "none"
+    elif spec.task_type is TaskType.TEXT_CLASSIFICATION:
+        # Any number of input fields; the target is one of the task's own label words.
+        values = [_words(rng, rng.randint(8, 40)) for _ in spec.input_fields]
+        labels = list(((spec.row_adapter_options or {}).get("labels") or {}).values()) or ["yes", "no"]
+        target = str(rng.choice(labels))
+    elif spec.task_type is TaskType.MATH_REASONING:
+        a, b = rng.randint(2, 50), rng.randint(2, 50)
+        values = [f"what is {a} plus {b} {_words(rng, 4)}"]
+        target = f"{a} + {b} = {a + b}\n#### {a + b}"
     else:  # DOMAIN_GENERATION
         values = [_words(rng, rng.randint(30, 60)), f"compute {_words(rng, 2)}"]
         target = _words(rng, rng.randint(8, 25))

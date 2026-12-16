@@ -31,6 +31,13 @@ TOLERANCE = 1e-9
 
 BACKBONE = "BACKBONE"
 CREATE = "CREATE"
+#: Study 2 (C3): merge two stored adapters into one, then CREATE the new task's adapter.
+COMPRESS = "COMPRESS"
+
+#: C2 (D-031): what "cheaper" means.  ``adapters`` is Study 1's ranking (adapter count, then
+#: training time); ``bytes`` ranks by stored bytes, then training time, so a lossless fused
+#: adapter (rank 2r, the bytes of two adapters) is no cheaper than CREATE.
+COST_BASES = ("adapters", "bytes")
 
 #: D-027: metrics on an interval scale -- no meaningful zero, so "x % of the score" is not defined.
 #: Rescaled BERTScore-F1 subtracts the encoder's baseline and is mostly negative on ELI5 (backbone
@@ -151,7 +158,11 @@ class OptionMeasure:
     def forgetting(self) -> float:
         return max(self.old_drops.values(), default=0.0)
 
-    def cost(self) -> tuple[int, float]:
+    def cost(self, basis: str = "adapters") -> tuple[int, float]:
+        if basis == "bytes":
+            return (self.stored_bytes, self.training_seconds)
+        if basis != "adapters":
+            raise ValueError(f"unknown cost basis '{basis}'; expected one of {COST_BASES}")
         return (self.adapters_after, self.training_seconds)
 
 
@@ -201,7 +212,7 @@ def executed_option(chosen_key: str, *, at_cap: bool, fallback: str = CAP_FALLBA
 
 def choose_oracle(options: Mapping[str, OptionMeasure], *, at_cap: bool = False,
                   equivalence: float = EQUIVALENCE, forgetting: float = FORGETTING,
-                  zero_shot: float | None = None) -> dict[str, Any]:
+                  zero_shot: float | None = None, cost_basis: str = "adapters") -> dict[str, Any]:
     """Cheapest acceptable option: fewest adapters, then least training, then higher score.
 
     Uncapped, CREATE is always acceptable against itself, so the oracle always exists.  Capped,
@@ -213,30 +224,49 @@ def choose_oracle(options: Mapping[str, OptionMeasure], *, at_cap: bool = False,
     bar = equivalence_bar(create.new_score, equivalence=equivalence, zero_shot=zero_shot)
     acceptable = [o for o in pool if at_least(o.new_score, bar) and at_most(o.forgetting, forgetting)]
     if acceptable:
-        best = min(acceptable, key=lambda o: (o.cost(), -o.new_score, o.key))
+        best = min(acceptable, key=lambda o: (o.cost(cost_basis), -o.new_score, o.key))
         return {"option": best.key, "acceptable": True, "rule": "cheapest acceptable"}
     safe = [o for o in pool if at_most(o.forgetting, forgetting)] or pool
-    best = max(safe, key=lambda o: (o.new_score, -o.adapters_after, -o.training_seconds))
+    size = (lambda o: o.stored_bytes) if cost_basis == "bytes" else (lambda o: o.adapters_after)
+    best = max(safe, key=lambda o: (o.new_score, -size(o), -o.training_seconds))
     return {"option": best.key, "acceptable": False,
             "rule": "cap: no feasible acceptable option; best feasible score within the forgetting tolerance"}
 
 
 def decision_quality(chosen_key: str, options: Mapping[str, OptionMeasure], oracle_key: str, *,
                      equivalence: float = EQUIVALENCE, forgetting: float = FORGETTING,
-                     zero_shot: float | None = None) -> dict[str, Any]:
-    """Item 7: decision correct, quality shortfall, cost excess, forgetting."""
+                     zero_shot: float | None = None, cost_basis: str = "adapters",
+                     extra_training_seconds: float = 0.0) -> dict[str, Any]:
+    """Item 7: decision correct, quality shortfall, cost excess, forgetting.
+
+    ``extra_training_seconds`` (C1, FR-S1.2) is training the policy spent before deciding -- a
+    temporary adapter trained and then not kept.  When it is non-zero the decision is correct only
+    if it is acceptable and its cost *including* that training is no more than the oracle's.
+    """
     chosen, oracle, create = options[chosen_key], options[oracle_key], options[CREATE]
     bar = equivalence_bar(create.new_score, equivalence=equivalence, zero_shot=zero_shot)
     acceptable = at_least(chosen.new_score, bar) and at_most(chosen.forgetting, forgetting)
-    correct = chosen_key == oracle_key or (acceptable and chosen.cost() <= oracle.cost())
-    return {
+    spent = chosen.training_seconds + extra_training_seconds
+    chosen_cost = (chosen.cost(cost_basis)[0], spent)
+    if extra_training_seconds:
+        correct = acceptable and chosen_cost <= oracle.cost(cost_basis)
+    else:
+        correct = chosen_key == oracle_key or (acceptable and chosen_cost <= oracle.cost(cost_basis))
+    excess = {"adapters": chosen.adapters_after - oracle.adapters_after,
+              "training_seconds": spent - oracle.training_seconds}
+    if cost_basis == "bytes":
+        excess["bytes"] = chosen.stored_bytes - oracle.stored_bytes
+    out = {
         "decision_correct": bool(correct),
         "acceptable": bool(acceptable),
         "quality_shortfall": max(0.0, bar - chosen.new_score),
-        "cost_excess": {"adapters": chosen.adapters_after - oracle.adapters_after,
-                        "training_seconds": chosen.training_seconds - oracle.training_seconds},
+        "cost_excess": excess,
         "forgetting": chosen.forgetting,
     }
+    if extra_training_seconds:
+        out["same_option_as_oracle"] = chosen_key == oracle_key
+        out["training_seconds_before_deciding"] = extra_training_seconds
+    return out
 
 
 # --------------------------------------------------------------------------------------
@@ -364,3 +394,79 @@ def amaun_order(*, reuse_choice: str | None, backbone: Mapping[str, float],
                     "reason": f"U={utilities[best]:.4f} >= tau_u={tau_u:.4f}"}
         return {"option": CREATE, "step": 3, "reason": f"max U={utilities[best]:.4f} < tau_u={tau_u:.4f}"}
     return {"option": CREATE, "step": 3, "reason": "no utilities"}
+
+
+# --------------------------------------------------------------------------------------
+# Study 2 decision rules (D-031): C1 order and C3 cap-aware choice
+# --------------------------------------------------------------------------------------
+
+
+def amaun_v2_order(*, reuse_choice: str | None, backbone: Mapping[str, float], temp: Mapping[str, float],
+                   utilities: Mapping[str, float] | None, tau_u: float | None,
+                   equivalence: float = EQUIVALENCE) -> dict[str, Any]:
+    """C1 (FR-S1.1): REUSE (gate, before training) -> BACKBONE (vs the temporary adapter) -> FUSE -> CREATE.
+
+    Unlike :func:`amaun_order`, BACKBONE must reach the equivalence bar of the *temporary adapter's*
+    SUPPORT probe score -- the same tolerance CREATE is held to -- instead of the best stored
+    candidate's.  Every outcome after the gate is decided with the temporary adapter trained, which
+    the scoring charges (``temp_trained``).  The bar is the sign-safe form (D-027).
+    """
+    if reuse_choice is not None:
+        return {"option": f"REUSE:{reuse_choice}", "step": 1, "temp_trained": False,
+                "reason": "reuse evidence fired (before training)"}
+    bar = equivalence_bar(temp["score"], equivalence=equivalence)
+    if at_least(backbone["score"], bar):
+        return {"option": BACKBONE, "step": 2, "temp_trained": True,
+                "reason": f"backbone SUPPORT score {backbone['score']:.4f} >= bar {bar:.4f} of the temporary adapter's"}
+    if utilities and tau_u is not None:
+        best = max(utilities, key=lambda c: (utilities[c], c))
+        if utilities[best] >= tau_u:
+            return {"option": f"FUSE:{best}", "step": 3, "temp_trained": True,
+                    "reason": f"U={utilities[best]:.4f} >= tau_u={tau_u:.4f}"}
+        return {"option": CREATE, "step": 4, "temp_trained": True,
+                "reason": f"max U={utilities[best]:.4f} < tau_u={tau_u:.4f}"}
+    return {"option": CREATE, "step": 4, "temp_trained": True, "reason": "no utilities"}
+
+
+def predicted_degradation(relative_new: float, forgetting: float) -> float:
+    """Worst predicted loss over the tasks a merge touches: ``max(1 - r_hat, f_hat)``, floored at 0."""
+    return max(0.0, 1.0 - float(relative_new), float(forgetting))
+
+
+def cap_aware_choice(*, backbone_score: float, temp_score: float,
+                     best_host: tuple[str, float, float] | None,
+                     best_pair: tuple[str, str, float, float] | None) -> dict[str, Any]:
+    """C3 (FR-S3.1): at the cap, the option with the smallest predicted worst-task degradation.
+
+    - BACKBONE: the new task's shortfall ``1 - backbone/temp`` on SUPPORT (no forgetting);
+    - FUSE host: ``max(1 - r_hat, f_hat)`` of ``best_host = (id, r_hat, f_hat)``;
+    - COMPRESS i+j then CREATE: ``max(1 - r_hat, f_hat)`` of ``best_pair = (i, j, r_hat, f_hat)``
+      (j merged into i; the new task then gets its own adapter at full quality).
+
+    Ties go to BACKBONE, then FUSE (cheapest first).
+    """
+    shortfall = 0.0 if temp_score <= 0 else max(0.0, 1.0 - backbone_score / temp_score)
+    candidates = [(shortfall, 0, BACKBONE, {"predicted_shortfall": shortfall})]
+    if best_host is not None:
+        host, r_hat, f_hat = best_host
+        candidates.append((predicted_degradation(r_hat, f_hat), 1, f"FUSE:{host}",
+                           {"predicted_relative_new": r_hat, "predicted_forgetting": f_hat}))
+    if best_pair is not None:
+        keep, merged, r_hat, f_hat = best_pair
+        candidates.append((predicted_degradation(r_hat, f_hat), 2, f"{COMPRESS}:{keep}+{merged}",
+                           {"predicted_relative_new": r_hat, "predicted_forgetting": f_hat}))
+    loss, _, option, detail = min(candidates, key=lambda c: (c[0], c[1]))
+    return {"option": option, "predicted_degradation": loss, "detail": detail,
+            "alternatives": {c[2]: c[0] for c in candidates},
+            "reason": f"cap: smallest predicted worst-task degradation ({loss:.4f})"}
+
+
+def validation_rule_choice(measured: Mapping[str, Mapping[str, float]]) -> dict[str, Any]:
+    """C3 (FR-S3.2): ``measured[option] = {task: relative score}`` on VALIDATION for every affected task;
+    the option with the highest minimum relative score.  Ties keep the first option listed."""
+    if not measured:
+        return {"option": BACKBONE, "reason": "no measured option"}
+    order = list(measured)
+    best = max(order, key=lambda o: (min(measured[o].values()) if measured[o] else float("-inf"), -order.index(o)))
+    return {"option": best, "min_relative_score": min(measured[best].values()) if measured[best] else None,
+            "reason": "highest minimum relative VALIDATION score over the affected tasks"}

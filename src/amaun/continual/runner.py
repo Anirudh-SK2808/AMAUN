@@ -591,12 +591,17 @@ class ContinualRunner:
         return gate.decide(features, run_mode=self.cfg.run_mode.value), features
 
     def reuse_gate_features(self, task_id: str, candidates: Sequence[AdapterEntry], *,
-                            probe_examples: int) -> dict[str, dict[str, float | None]]:
-        """Temp-free gate features of ``candidates`` on ``task_id``'s SUPPORT (manager guard)."""
+                            probe_examples: int, indices: Sequence[int] | None = None,
+                            ) -> dict[str, dict[str, float | None]]:
+        """Temp-free gate features of ``candidates`` on ``task_id``'s SUPPORT (manager guard).
+
+        ``indices`` (C4) probes those SUPPORT rows instead of the first ``probe_examples``.
+        """
         from amaun.manager.reuse_gate import compute_gate_features, support_probe_batches
 
         probe = support_probe_batches(
             self.backbone.tokenizer, self.tasks[task_id], self.splits[task_id], count=probe_examples,
+            **({"indices": indices} if indices is not None else {}),
         )
         return compute_gate_features(
             model=self.peft_model, device=self.backbone.device, probe_batches=probe,

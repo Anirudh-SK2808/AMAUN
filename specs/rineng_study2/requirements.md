@@ -1,0 +1,72 @@
+# rineng_study2 — Requirements (C1–C5, C9, Study 2 driver, streams)
+
+Source: `docs/rineng_revision_plan.md` §5–§6 and `docs/decision_register.md` D-031. Multi-backbone
+support (C0) is `specs/rineng_study2_backbones/`. Baselines (C7), federated (C8) and the vLLM
+scoring path (C6) have their own sections below because they are separate code paths.
+
+Every Study 1 behaviour stays reproducible: each change is behind a config key whose absence gives
+the Study 1 behaviour, and the D-030 replay identity checks keep passing.
+
+## C1 — BACKBONE held to the CREATE tolerance
+
+| ID | Requirement |
+|---|---|
+| FR-S1.1 | Policy `amaun_v2`: REUSE gate (before training) → temporary adapter → BACKBONE only if the backbone's SUPPORT probe score reaches the equivalence bar of the temporary adapter's SUPPORT probe score → FUSE if U* ≥ τu → CREATE. |
+| FR-S1.2 | A decision made after training the temporary adapter records `temp_trained: true`; the scored cost of an executed BACKBONE or REUSE under such a decision includes the temporary adapter's training time. Study 1 policies are scored exactly as before. |
+
+## C2 — Cost in bytes
+
+| ID | Requirement |
+|---|---|
+| FR-S2.1 | `full_study.criteria.cost_basis: adapters | bytes` (absent = `adapters`, Study 1). With `bytes`, the oracle, decision correctness and cost excess rank options by stored bytes, then training time. Cost excess always reports adapters, bytes and seconds. |
+| FR-S2.2 | `full_study.fusion_selection.require_byte_saving: true` makes only fusion variants whose stored fused adapter is no larger than one rank-r adapter eligible in Phase 2 (so a FUSE can save bytes over CREATE). Absent = Study 1 rule. |
+| FR-S2.3 | Sensitivity margins `full_study.criteria.sensitivity: [[eq, forgetting], ...]` re-score every task under each pair; reported beside the primary table, labelled secondary. |
+
+## C3 — Compression and cap-aware decisions (streams)
+
+| ID | Requirement |
+|---|---|
+| FR-S3.1 | At the cap, `amaun_v2` chooses among BACKBONE for the new task, FUSE the new task into a host, and COMPRESS two stored adapters then CREATE, by the smallest predicted worst-task degradation: BACKBONE `1 − probe(backbone)/probe(temp)`; FUSE `max(1 − r̂, f̂)` of the best host; COMPRESS `max(1 − r̂, f̂)` of the best stored pair (Eq. 17), where r̂ and f̂ are the utility model's relative-new and forgetting heads. Ties go to BACKBONE. |
+| FR-S3.2 | Policy `compress_val`: the simple rule R3 asks for. At the cap it measures, on VALIDATION, the top-k FUSE hosts and top-k stored pairs (k configurable) and executes the option with the highest minimum relative score over every affected task (new and old). |
+| FR-S3.3 | Every compression event logs the merged pair, the scores of every task served by the merged adapter immediately after the event, and again at the end of the stream. |
+
+## C4 — Reuse gate
+
+| ID | Requirement |
+|---|---|
+| FR-S4.1 | `utility.reuse_gate.tie_break: id | similarity` (absent = `id`). `similarity` breaks equal predicted gaps by the smaller task-representation distance, then by id. |
+| FR-S4.2 | Probe size from `full_study.probe_examples` (Study 2: 64). |
+| FR-S4.3 | `full_study.reuse_gate_draws: K` re-runs the gate and the BACKBONE probe rule on K independent SUPPORT draws per held-out task (seeded); reports the selection frequency of every candidate and the share of draws whose selected option is acceptable on the measured TEST options. |
+
+## C5 — Utility cross-validation
+
+| ID | Requirement |
+|---|---|
+| FR-S5.1 | `full_study.utility_cv.holdout: new_task | both_roles` (absent = `new_task`). `both_roles` holds out a task group (a task and its duplicates) as the incoming task **and** removes every training pair in which the group is the host. |
+| FR-S5.2 | `full_study.utility_cv.nested_selection: true` additionally runs the whole selection — model family, hyperparameter and τu — inside each outer fold and reports the out-of-fold thresholded decision accuracy (FUSE chosen iff a beneficial merge exists, and of the right host). The final model is still fitted on all pairs by the registered rule. |
+| FR-S5.3 | Supervision examples record the host task, so the holdout can find a pair's host. |
+
+## C9 — Task pool
+
+| ID | Requirement |
+|---|---|
+| FR-S9.1 | Every Study 2 task is a curriculum entry with a pinned revision, licence note, row adapter, prompt, metrics and volumes; no code change is needed for tasks the existing row adapters handle. |
+| FR-S9.2 | New row adapter `final_answer` (GSM8K: the text after `####`), and metric `numeric_match` (numbers compared after normalisation). |
+| FR-S9.3 | `scripts/verify_tasks.py` fetches a few rows of every configured task on the run host and checks fields, labels and revisions, before any registration. |
+
+## Study 2 driver
+
+| ID | Requirement |
+|---|---|
+| FR-SD.1 | `Study2(FullStudy)` with config `configs/experiments/study2.yaml`; selected per backbone with `--backbone` and per seed with `--seed`. |
+| FR-SD.2 | Phase 3 adds `study2.fused_host_pairs` supervision pairs whose host is an already-fused adapter (seeded choice of (A, B, C): fuse A into B, then measure C into the fused host). |
+| FR-SD.3 | Phase 5 measures FUSE into every candidate (`full_study.fuse_top_k: null` = all), unless the pre-registered fallback (`study2.fuse_fallback`) applies to this seed. |
+| FR-SD.4 | Phase 6 runs every configured arrival order (`study2.stream.orders`: random with a seed, `related_first`, `unrelated_first`) × cap × policy, and the baselines of C7 on the same orders. |
+| FR-SD.5 | Every artefact records backbone, seed, order and the code-path switches above. |
+
+## Acceptance
+
+- Whole suite green, Study 1 config hashes unchanged, D-030 replay checks pass.
+- Unit tests on hand-built numbers for every new rule (C1, C2, C3 rule, C4 tie-break, C5 holdout).
+- A dummy-tier Study 2 runs end to end on `dummy-qwen2` with a reduced task list, including one
+  stream with a cap that forces compression.

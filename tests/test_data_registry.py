@@ -13,8 +13,10 @@ def test_curriculum_has_the_six_initial_tasks(tasks):
     # SENTIMENT_CLASSIFICATION (IMDb, l4_decision_study) and NAMED_ENTITY_RECOGNITION (CoNLL-2003,
     # l4_full_study) exist for opt-in tasks registered in the curriculum but not part of the default
     # six-task order.
+    # TEXT_CLASSIFICATION and MATH_REASONING likewise exist only for Study 2's opt-in pool (D-032).
     assert {task.task_type for task in tasks} == set(TaskType) - {
-        TaskType.SENTIMENT_CLASSIFICATION, TaskType.NAMED_ENTITY_RECOGNITION}
+        TaskType.SENTIMENT_CLASSIFICATION, TaskType.NAMED_ENTITY_RECOGNITION,
+        TaskType.TEXT_CLASSIFICATION, TaskType.MATH_REASONING}
 
 
 def test_every_task_documents_its_license_and_test_source(tasks):
