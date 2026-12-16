@@ -598,7 +598,7 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
         if method == "sapt":
             routed = RoutedModel(study, branches, router, trainable_last=False)
             try:
-                result = study.final_evaluator.evaluate(study.tasks[task_id], evaluator_guard(study.splits[task_id]),
+                result = study.stream_evaluator.evaluate(study.tasks[task_id], evaluator_guard(study.splits[task_id]),
                                                         model=routed, adapter_id=f"{name}", split=SplitName.TEST,
                                                         max_examples=n)
                 return float(result.primary_score)
@@ -662,8 +662,9 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
         "records": state["records"],
         "inference": ("all branches summed; no task identity" if method in ("olora", "inflora")
                       else "blocks mixed per input by the router; no task identity"),
-        # SAPT's routed model is scored on the HF path only (no vLLM path mixes adapters per input).
-        "test_scoring": "hf" if method == "sapt" else study._engine(study.stream_test_engine),
+        # SAPT's routed model is scored on the HF path only (no vLLM path mixes adapters per input),
+        # at the stream's batch size like every other arm.
+        "test_scoring": study.scoring_label("hf_stream" if method == "sapt" else study.stream_test_engine),
     }
 
 

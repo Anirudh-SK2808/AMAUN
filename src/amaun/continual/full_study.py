@@ -34,7 +34,7 @@ import json
 import math
 import re
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -280,10 +280,18 @@ class FullStudy(DecisionStudy):
 
         #: C6 (D-031): generation through a vLLM server, only once validated against this path.
         self.vllm = None
-        #: D-032: the sequential stream's TEST scores stay on HF, since SAPT (compared there) has no vLLM path.
-        self.stream_test_engine = str(cfg.get("evaluation.stream_test_backend", "hf"))
-        if self.stream_test_engine not in ("hf", "vllm"):
-            raise PreconditionError(f"evaluation.stream_test_backend must be hf or vllm, not {self.stream_test_engine!r}")
+        #: D-032: the sequential stream's TEST scores stay on HF, since SAPT (compared there) has no
+        #: vLLM path; every arm's are generated at ``evaluation.stream_test_batch_size``.
+        backend = str(cfg.get("evaluation.stream_test_backend", "hf"))
+        if backend not in ("hf", "vllm"):
+            raise PreconditionError(f"evaluation.stream_test_backend must be hf or vllm, not {backend!r}")
+        self.stream_test_engine = "hf_stream" if backend == "hf" else "vllm"
+        registered = self.final_evaluator.generation
+        stream_batch = int(cfg.get("evaluation.stream_test_batch_size", registered.batch_size))
+        self.stream_evaluator = self.final_evaluator
+        if stream_batch != registered.batch_size:
+            self.stream_evaluator = copy.copy(self.final_evaluator)        # shares the scorers
+            self.stream_evaluator.generation = replace(registered, batch_size=stream_batch)
         if str(cfg.get("evaluation.backend", "hf")) == "vllm":
             from amaun.evaluation.vllm_backend import VLLMClient, VLLMConfig, VLLMEvaluator
 
@@ -348,10 +356,29 @@ class FullStudy(DecisionStudy):
 
     def _engine(self, engine: str | None) -> str:
         """The path that scores one measurement: HF unless the vLLM backend is on (C6), where
-        ``engine="hf"`` keeps it on HF (the stream's TEST scores, D-032)."""
-        if engine not in (None, "hf", "vllm"):
-            raise ValueError(f"engine must be hf or vllm, not {engine!r}")
+        ``engine="hf"`` keeps it on HF; ``"hf_stream"`` is HF at the stream's batch size (D-032)."""
+        if engine not in (None, "hf", "vllm", "hf_stream"):
+            raise ValueError(f"engine must be hf, hf_stream or vllm, not {engine!r}")
+        if engine == "hf_stream":
+            return engine
         return "hf" if self.vllm is None else (engine or "vllm")
+
+    def _engine_key(self, engine: str) -> str:
+        """The cache-key suffix of an engine: none for the registered HF path, so Study 1's keys hold."""
+        if engine == "vllm":
+            return "|vllm"
+        batch = self.stream_evaluator.generation.batch_size
+        if engine == "hf_stream" and batch != self.final_evaluator.generation.batch_size:
+            return f"|hf_b{batch}"
+        return ""
+
+    def scoring_label(self, engine: str | None) -> str:
+        """How a measurement on ``engine`` is generated, as the result files record it."""
+        engine = self._engine(engine)
+        if engine == "vllm":
+            return "vllm"
+        evaluator = self.stream_evaluator if engine == "hf_stream" else self.final_evaluator
+        return f"hf (batch {evaluator.generation.batch_size})"
 
     def _measure(self, delta: AdapterDelta | None, task_id: str, *, split: SplitName, n: int,
                  label: str, engine: str | None = None) -> dict[str, Any]:
@@ -362,7 +389,7 @@ class FullStudy(DecisionStudy):
         is never served where an HF one was asked for (D-032), so the engine is part of the key.
         """
         engine = self._engine(engine)
-        key = f"{self._delta_key(delta)}|{task_id}|{split.value}|{n}" + ("|vllm" if engine == "vllm" else "")
+        key = f"{self._delta_key(delta)}|{task_id}|{split.value}|{n}" + self._engine_key(engine)
         cache = self.ckpt.cache("evaluations")
         if key in cache:
             return cache[key]
@@ -393,12 +420,14 @@ class FullStudy(DecisionStudy):
                   n: int, engine: str | None = None) -> Any:
         """Generate and score with ``delta`` (None = backbone): merged (D-026) or installed as LoRA,
         or through the vLLM server (C6) unless ``engine="hf"``."""
-        if self._engine(engine) == "vllm":
+        engine = self._engine(engine)
+        if engine == "vllm":
             return self.vllm.evaluate(task, guard, delta=delta, split=split, max_examples=n)
+        evaluator = self.stream_evaluator if engine == "hf_stream" else self.final_evaluator
         with self._eval_model(delta) as model:
-            return self.final_evaluator.evaluate(task, guard, model=model,
-                                                 adapter_id=None if delta is None else delta.adapter_id,
-                                                 split=split, max_examples=n)
+            return evaluator.evaluate(task, guard, model=model,
+                                      adapter_id=None if delta is None else delta.adapter_id,
+                                      split=split, max_examples=n)
 
     def _eval_model(self, delta: AdapterDelta | None):
         """Context yielding the model that generates with ``delta``: merged weights (D-026) or the

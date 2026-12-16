@@ -253,6 +253,6 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
         "final_repository_size": len(entries),
         "final_repository_bytes": sum(e.delta.storage_bytes() for e in entries),
         "reevaluation": "naive (every task every step)" if naive else "R3 (new + changed tasks, then all at the end)",
-        "test_scoring": study._engine(study.stream_test_engine),
+        "test_scoring": study.scoring_label(study.stream_test_engine),
         **({"compression_events": compressions} if compressions else {}),
     }

@@ -1018,6 +1018,24 @@ so about 24 h more per backbone over its five orders, more on the larger backbon
 projection already prices every stream TEST score at the HF path's cost, so the D-031 fallback test
 is unchanged.
 
+**Stream scoring batch (C6, chosen 2026-12-17).** Every Phase 6 TEST score, SAPT's included, is
+generated on HF at batch 32 (`evaluation.stream_test_batch_size`); batch 8 stays the registered HF
+path everywhere else, so the Qwen vLLM validation stands. Measured on Qwen2.5-1.5B, backbone, the C6
+VALIDATION examples (gsm8k n = 300, others n = 100), against batch 8 under the noise-referenced rule:
+
+| Batch | gsm8k identical / diff / flips (p) | sum identical | speed-up vs batch 8 |
+|---|---|---|---|
+| 16 | 0.48 / 0.020 / 10:4 (0.18) | 0.49 | 1.4-2.2x |
+| 32 | 0.47 / 0.017 / 12:7 (0.36) | 0.46 | 2.0-3.3x |
+| 64 | 0.47 / 0.030 / 14:5 (0.06) | 0.40 | 2.6-4.4x |
+
+All pass on every task; batch 8 re-run against itself matched only 0.43 of gsm8k and 0.34 of sum
+predictions, so these differences are the HF path's own noise. Batch 64 adds 1.0-1.3x over batch 32,
+sits at the sign test's edge on gsm8k and needs the largest KV cache on the 8B backbone; batch 32 is
+the choice. Generation memory stayed below the evaluator's teacher-forced loss pass (batch 16) at
+every batch size. The engine and batch are part of each measurement's cache key, and each stream file
+records `test_scoring` ("hf (batch 32)").
+
 **Real backbones (T-11, checked 2026-12-17 on the test VM, CPU).** Pinned: Gemma 4 E4B
 `4ecc2ba63bcac23ba4a767fc87025b1450f84c9c` (16.0 GB), Ministral 3 8B BF16
 `fb3313d27dd71163eb24636a1845883489b542f2` (17.9 GB; the repo's second copy of the weights in the

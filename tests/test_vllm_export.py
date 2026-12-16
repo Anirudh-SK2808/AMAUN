@@ -159,6 +159,7 @@ def test_noise_rule_reads_the_registered_config():
     assert NoiseRule.from_config(section) == NoiseRule(1, 0.05, 0.01, 0.05)
     assert section["n_for"] == {"gsm8k": 300}
     assert cfg["evaluation"]["stream_test_backend"] == "hf"
+    assert cfg["evaluation"]["stream_test_batch_size"] == 32
 
 
 # --------------------------------------------------------------------------------------
@@ -170,10 +171,13 @@ class _MeasureStub:
     from amaun.continual.full_study import FullStudy as _F
 
     _engine = _F._engine
+    _engine_key = _F._engine_key
     _measure = _F._measure
 
-    def __init__(self, vllm: object | None) -> None:
+    def __init__(self, vllm: object | None, stream_batch: int = 32) -> None:
         self.vllm, self.calls, self.store = vllm, [], {}
+        self.final_evaluator = SimpleNamespace(generation=SimpleNamespace(batch_size=8))
+        self.stream_evaluator = SimpleNamespace(generation=SimpleNamespace(batch_size=stream_batch))
         self.ckpt = SimpleNamespace(cache=lambda name: self.store, save=lambda elapsed: None)
         self.tasks = {"t": SimpleNamespace(primary_score="exact_match")}
         self.splits = {"t": None}
@@ -217,3 +221,18 @@ def test_without_vllm_every_request_is_hf_under_study_1s_cache_key(monkeypatch):
     study._measure(None, "t", split=SplitName.TEST, n=2, label="option")
     study._measure(None, "t", split=SplitName.TEST, n=2, label="stream", engine="hf")
     assert study.calls == ["hf"] and list(study.store) == ["backbone|t|test|2"]
+
+
+def test_stream_scores_use_the_stream_batch_with_their_own_cache_key(monkeypatch):
+    import amaun.continual.full_study as full_study
+
+    monkeypatch.setattr(full_study, "evaluator_guard", lambda splits: None)
+    for vllm in (None, object()):                 # with or without the vLLM backend
+        study = _MeasureStub(vllm=vllm)
+        study._measure(None, "t", split=SplitName.TEST, n=2, label="option")
+        record = study._measure(None, "t", split=SplitName.TEST, n=2, label="stream", engine="hf_stream")
+        assert record["engine"] == "hf_stream" and study.calls[-1] == "hf_stream"
+        assert "backbone|t|test|2|hf_b32" in study.store       # never a batch-8 or vLLM score
+    same = _MeasureStub(vllm=None, stream_batch=8)                 # stream batch = registered batch
+    same._measure(None, "t", split=SplitName.TEST, n=2, label="stream", engine="hf_stream")
+    assert list(same.store) == ["backbone|t|test|2"]

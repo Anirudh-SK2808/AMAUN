@@ -65,6 +65,10 @@ evaluation:
   # re-evaluation and final), which stay on HF: SAPT mixes adapters per input and has no vLLM path,
   # so one engine scores every arm compared with it (D-032).
   stream_test_backend: hf
+  # Every arm's stream TEST scores, SAPT's included, are generated at this HF batch size (D-032):
+  # on Qwen2.5-1.5B, batch 32 is 2.0-3.3x faster than batch 8 and no further from it than batch 1
+  # is (the noise-referenced rule); batch 64 adds 1.0-1.3x and sits at the sign test's edge on GSM8K.
+  stream_test_batch_size: 32
   vllm:
     base_url: http://127.0.0.1:8100
     served_model: base
