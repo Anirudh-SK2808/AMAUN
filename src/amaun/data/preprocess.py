@@ -9,6 +9,7 @@ and ``tests/test_loss_masking.py`` asserts it numerically rather than by inspect
 
 from __future__ import annotations
 
+import datetime
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -46,13 +47,44 @@ def _encode(tokenizer: Any, text: str) -> list[int]:
 #: Attributes the backbone loader sets on a tokenizer from its registry entry (D-031, FR-B8).
 TEMPLATE_KWARGS_ATTR = "_amaun_chat_template_kwargs"
 THINKING_MARKERS_ATTR = "_amaun_thinking_markers"
+SYSTEM_PROMPT_ATTR = "_amaun_system_prompt"
+TARGET_END_ATTR = "_amaun_target_end_id"
 
 
 def configure_chat_template(tokenizer: Any, template_kwargs: dict[str, Any],
-                            thinking_markers: Sequence[str]) -> None:
-    """Record a backbone's chat-template arguments and thinking markers on its tokenizer."""
+                            thinking_markers: Sequence[str], system_prompt: str | None = None) -> None:
+    """Record a backbone's chat-template arguments, thinking markers and fixed system message
+    on its tokenizer."""
     setattr(tokenizer, TEMPLATE_KWARGS_ATTR, dict(template_kwargs))
     setattr(tokenizer, THINKING_MARKERS_ATTR, tuple(thinking_markers))
+    setattr(tokenizer, SYSTEM_PROMPT_ATTR, system_prompt)
+
+
+def configure_target_end(tokenizer: Any, token: str | None, stop_ids: Sequence[int]) -> int | None:
+    """Record the id every training target ends with (``None``: the tokenizer's EOS).
+
+    The ending must be one of the ids generation stops on, or an adapter trained to emit it
+    would run on to the token cap (D-032)."""
+    if token is None:
+        end = getattr(tokenizer, "eos_token_id", None)
+    else:
+        end = tokenizer.convert_tokens_to_ids(token)
+        if end is None or end == getattr(tokenizer, "unk_token_id", None):
+            from amaun.errors import ConfigError
+
+            raise ConfigError(f"target_end_token {token!r} is not a token of this tokenizer")
+        setattr(tokenizer, TARGET_END_ATTR, int(end))
+    if end is not None and stop_ids and end not in stop_ids:
+        from amaun.errors import ConfigError
+
+        raise ConfigError(f"training targets would end with id {end}, which is not in the stop set {list(stop_ids)}")
+    return end
+
+
+def target_end_id(tokenizer: Any) -> int | None:
+    """The id appended to every training target: the registry's turn-closing token, else EOS."""
+    end = getattr(tokenizer, TARGET_END_ATTR, None)
+    return end if end is not None else getattr(tokenizer, "eos_token_id", None)
 
 
 def build_chat_prompt(tokenizer: Any, prompt: str) -> str:
@@ -67,9 +99,11 @@ def build_chat_prompt(tokenizer: Any, prompt: str) -> str:
     configured = hasattr(tokenizer, TEMPLATE_KWARGS_ATTR)
     if hasattr(tokenizer, "apply_chat_template"):
         kwargs = dict(getattr(tokenizer, TEMPLATE_KWARGS_ATTR, {}))
+        system = getattr(tokenizer, SYSTEM_PROMPT_ATTR, None)
+        messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
         try:
             rendered = tokenizer.apply_chat_template(
-                [{"role": "user", "content": prompt}],
+                messages,
                 tokenize=False,
                 add_generation_prompt=True,
                 **kwargs,
@@ -85,6 +119,13 @@ def build_chat_prompt(tokenizer: Any, prompt: str) -> str:
                 raise ConfigError(
                     f"the rendered chat prompt contains the thinking marker {marker!r}: thinking "
                     f"mode must be off for every backbone (D-031)")
+        today = datetime.date.today().isoformat()
+        if configured and today in rendered and today not in prompt:
+            from amaun.errors import ConfigError
+
+            raise ConfigError(
+                f"the rendered chat prompt contains today's date ({today}): the template's default "
+                f"system prompt depends on the day; set the backbone's system_prompt (D-032)")
         return rendered
     return prompt
 
@@ -158,7 +199,7 @@ def tokenize_example(
         use_chat_template=use_chat_template, truncation=prompt_truncation,
     )
     target_ids = _encode(tokenizer, example.target)[:max_target_tokens]
-    eos = getattr(tokenizer, "eos_token_id", None)
+    eos = target_end_id(tokenizer)
     if eos is not None:
         target_ids = target_ids + [eos]
     input_ids = prompt_ids + target_ids

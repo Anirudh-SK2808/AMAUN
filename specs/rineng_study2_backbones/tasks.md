@@ -54,3 +54,9 @@ green. Each task names its requirements and its completion test.
 - [ ] T-11 Fetch and pin the three real revisions; load each; adapted-module count (E4B expected
   258); one forward/backward; check Ministral's tokenizer loads with `AutoTokenizer`; record peak
   memory. Results go to the decision register.
+  Done on the test VM, CPU (2026-12-17; `scripts/check_backbone.py`, D-032 "Real backbones"): both
+  pinned and loaded offline; E4B 258 adapted modules (18 KV-shared layers), Ministral 238; towers
+  unadapted; forward/backward with gradients on every LoRA B; Ministral's tokenizer loads with
+  `AutoTokenizer` (`fix_mistral_regex=True`). Found and fixed: Ministral's dated default system
+  prompt (now a fixed system message), Gemma's target ending (now `<turn|>`). Open: GPU peak memory
+  on the H100 (`--batch-size 16 --seq-len 1024`).

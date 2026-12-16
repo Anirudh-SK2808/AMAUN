@@ -432,6 +432,7 @@ def _load_pretrained(
         revision=spec.revision,
         cache_dir=cache_dir,
         local_files_only=local_files_only,
+        **dict(spec.tokenizer_kwargs),
     )
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -504,11 +505,13 @@ def _load(cfg: ResolvedConfig) -> LoadedBackbone:
 
     # Registry-driven settings travel with the objects every caller already holds (FR-B6,
     # FR-B8): the LoRA scope on the model, the chat-template arguments on the tokenizer.
-    from amaun.data.preprocess import configure_chat_template
+    from amaun.data.preprocess import configure_chat_template, configure_target_end
+    from amaun.models.generation import stop_token_ids
 
     model._amaun_lora_scope = spec.lora_scope
     model._amaun_backbone_name = spec.name
-    configure_chat_template(tokenizer, spec.template_kwargs(), spec.thinking_markers)
+    configure_chat_template(tokenizer, spec.template_kwargs(), spec.thinking_markers, spec.system_prompt)
+    configure_target_end(tokenizer, spec.target_end_token, stop_token_ids(tokenizer, model))
 
     frozen = freeze_backbone(model)
     assert_backbone_frozen(model, allow=set())  # nothing may be trainable yet

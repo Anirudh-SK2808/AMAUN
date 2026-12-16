@@ -75,6 +75,9 @@
 
 - [x] Full suite green on the final code: 517 passed (test VM, CPU, 2026-12-17, after the D-032
   scoring changes). Rerun after any further change.
-- [ ] Real backbones fetched and pinned (T-11 of `specs/rineng_study2_backbones/tasks.md`).
+- [x] Real backbones fetched and pinned (T-11 of `specs/rineng_study2_backbones/tasks.md`; test VM,
+  2026-12-17): Gemma 4 E4B and Ministral 3 8B pinned and checked on CPU (D-032 "Real backbones");
+  Ministral's fixed system prompt, Gemma's `<turn|>` target ending and Ministral's tokenizer fix
+  adopted. Open: GPU peak memory on the H100 (`scripts/check_backbone.py --batch-size 16 --seq-len 1024`).
 - [ ] Day-one time projection per backbone; fallback decision (D-031).
 - [ ] Authors review D-032; mark `RESOLVED`.

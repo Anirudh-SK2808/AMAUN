@@ -54,7 +54,8 @@ def main() -> int:
 
     from huggingface_hub import HfApi, snapshot_download
 
-    resolved_sha = HfApi().model_info(spec.model_id, revision=pinned or "main").sha
+    info = HfApi().model_info(spec.model_id, revision=pinned or "main")
+    resolved_sha = info.sha
     if pinned is not None and pinned != resolved_sha:
         raise ConfigError(
             f"BACKBONE_REGISTRY[{cfg.run_mode.value}].revision is pinned to {pinned} but "
@@ -62,10 +63,17 @@ def main() -> int:
             f"different checkpoint would change every adapter trained against it (FR-1.4)."
         )
 
+    # Mistral repos also ship their weights in the mistral-inference layout
+    # (consolidated.safetensors, as large again).  Neither transformers nor vLLM's HF-format load
+    # reads it when the sharded HF weights are present, so it is not fetched.
+    names = [s.rfilename for s in (info.siblings or [])]
+    has_hf_weights = any(n.startswith("model") and n.endswith(".safetensors") for n in names)
+    ignore = ["consolidated*.safetensors"] if has_hf_weights else None
     local_path = snapshot_download(
         repo_id=spec.model_id,
         revision=resolved_sha,
         cache_dir=cache_dir,
+        ignore_patterns=ignore,
     )
     files = sorted(
         str(path.relative_to(local_path))
@@ -115,6 +123,7 @@ def main() -> int:
         "cache_dir": str(cache_dir),
         "snapshot_path": str(local_path),
         "files": files,
+        "ignored_patterns": ignore,
         "bytes_total": bytes_total,
         "verified_offline_load": verified_offline_load,
         "offline_load_error": offline_error,

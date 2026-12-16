@@ -97,6 +97,16 @@ class BackboneSpec:
     # Substrings whose presence in a rendered prompt means thinking mode is on (an error).
     thinking_markers: tuple[str, ...] = ()
     dummy_architecture: str | None = None
+    # Extra keyword arguments for ``AutoTokenizer.from_pretrained`` (e.g. fix_mistral_regex=True).
+    tokenizer_kwargs: tuple[tuple[str, Any], ...] = ()
+    # A fixed system message sent with every prompt.  ``None`` keeps the template's own default,
+    # if it has one (Qwen2.5's; Gemma 4 has none).  Set where that default would make prompts
+    # depend on the date or swallow the input budget (Ministral 3, D-032).
+    system_prompt: str | None = None
+    # The token every training target ends with: the one the chat template closes an assistant
+    # turn with.  ``None`` = the tokenizer's EOS, which is that token for Qwen2.5 (<|im_end|>) and
+    # Ministral 3 (</s>); Gemma 4's EOS is <eos> but its turns close with <turn|> (D-032).
+    target_end_token: str | None = None
 
     def template_kwargs(self) -> dict[str, Any]:
         return dict(self.chat_template_kwargs)
@@ -119,6 +129,9 @@ _MULTI_BACKBONE_DEFAULTS: dict[str, Any] = {
     "chat_template_kwargs": (),
     "thinking_markers": (),
     "dummy_architecture": None,
+    "tokenizer_kwargs": (),
+    "system_prompt": None,
+    "target_end_token": None,
 }
 
 
@@ -205,9 +218,9 @@ BACKBONE_REGISTRY: _BackboneRegistry = _BackboneRegistry({
         revision=None,
     ),
     # ---- Study 2 backbones (D-031).  bf16, no quantisation, the same max_seq_len as the
-    # Qwen2.5-1.5B entry so every backbone sees identically truncated inputs.  Revisions are
-    # pinned from scripts/fetch_backbone.py on the H100 host before Study 2 starts; until then
-    # an ``actual`` run refuses them (FR-B3).
+    # Qwen2.5-1.5B entry so every backbone sees identically truncated inputs.  Revisions were
+    # pinned from scripts/fetch_backbone.py on the test VM (2026-12-17, T-11); an unpinned entry
+    # is refused by an ``actual`` run (FR-B3).
     "gemma-4-e4b-it": BackboneSpec(
         name="gemma-4-e4b-it",
         model_id="google/gemma-4-E4B-it",
@@ -220,11 +233,13 @@ BACKBONE_REGISTRY: _BackboneRegistry = _BackboneRegistry({
         notes="Gemma 4 E4B, instruction-tuned, text only (vision/audio towers loaded, frozen, "
               "unadapted). Thinking off. AutoModelForCausalLM maps gemma4 to "
               "Gemma4ForConditionalGeneration.",
-        revision=None,
+        revision="4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
         loader="causal_lm",
         lora_scope=_MULTIMODAL_DECODER,
         chat_template_kwargs=(("enable_thinking", False),),
         thinking_markers=("<|think|>", "<|channel>thought"),
+        # <eos> after an answer costs the backbone ~22 nats; its turns close with <turn|> (T-11).
+        target_end_token="<turn|>",
     ),
     "ministral-3-8b-instruct": BackboneSpec(
         name="ministral-3-8b-instruct",
@@ -237,10 +252,15 @@ BACKBONE_REGISTRY: _BackboneRegistry = _BackboneRegistry({
         is_reportable=True,
         notes="Ministral 3 8B Instruct, BF16 release (the main Instruct repo is FP8), text only "
               "(Pixtral vision tower loaded, frozen, unadapted). No thinking mode.",
-        revision=None,
+        revision="fb3313d27dd71163eb24636a1845883489b542f2",
         loader="image_text_to_text",
         lora_scope=_MULTIMODAL_DECODER,
         thinking_markers=("[THINK]",),
+        # Without a system message the template inserts Mistral's ~530-token default, which
+        # states today's date (T-11, D-032).
+        system_prompt="You are a helpful assistant.",
+        # The repo's tokenizer.json ships a wrong pre-tokenizer regex; transformers fixes it.
+        tokenizer_kwargs=(("fix_mistral_regex", True),),
     ),
 })
 

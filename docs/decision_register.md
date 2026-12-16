@@ -958,7 +958,8 @@ every EOS id in the checkpoint's `generation_config` (`amaun.models.generation.s
 E4B's tokenizer EOS is 1 but its generation_config ends turns on `[1, 106, 50]`: stopping on 1 alone
 would let the untrained backbone run past its answer to the token cap and depress every BACKBONE
 score. Qwen2.5 gains 151643 next to 151645; Ministral 3 and the dummy backbones are unchanged (one id).
-Training targets still end with the tokenizer's EOS. The vLLM server runs with
+Training targets end with the token the chat template closes a turn with (see "Real backbones"
+below). The vLLM server runs with
 `--generation-config vllm` and each request sends every field the HF path sets (greedy, top-p 1,
 top-k off, `repetition_penalty` from the config): Qwen2.5's checkpoint default 1.1 would otherwise
 apply on the vLLM path only. Each adapter checked must also change some HF prediction from the
@@ -1016,6 +1017,29 @@ final scores, the fused and compressed adapters) -- about 5 h per order, against
 so about 24 h more per backbone over its five orders, more on the larger backbones. The day-one
 projection already prices every stream TEST score at the HF path's cost, so the D-031 fallback test
 is unchanged.
+
+**Real backbones (T-11, checked 2026-12-17 on the test VM, CPU).** Pinned: Gemma 4 E4B
+`4ecc2ba63bcac23ba4a767fc87025b1450f84c9c` (16.0 GB), Ministral 3 8B BF16
+`fb3313d27dd71163eb24636a1845883489b542f2` (17.9 GB; the repo's second copy of the weights in the
+mistral-inference layout, `consolidated.safetensors`, is not fetched -- neither transformers nor vLLM's
+HF-format load reads it), Qwen2.5-1.5B unchanged; offline loads verified. `scripts/check_backbone.py`:
+Gemma has 42 decoder layers, 18 of them KV-shared without k/v projections, so 258 adapted modules as
+designed; Ministral 34 layers, 238; no tower module adapted on either; every LoRA B receives a
+gradient; the backbone stays frozen and its fingerprint unchanged; both stop on their own (Gemma on
+`<turn|>`, Ministral on `</s>`). GPU peak memory is measured on the H100. Three settings follow
+(adopted by the authors, 2026-12-17):
+1. Ministral 3 gets a fixed system message, "You are a helpful assistant." Without one its template
+   inserts Mistral's default system prompt (about 530 tokens, stating today's date): prompts would
+   change from day to day and lose half the 1,024-token budget. With it the check prompt is 37 tokens
+   instead of 571, and no date. Qwen keeps its built-in default (as in Study 1); Gemma has none. A
+   rendered prompt that contains today's date is now an error.
+2. Training targets end with the token the chat template closes an assistant turn with: the
+   tokenizer's EOS for Qwen (`<|im_end|>`) and Ministral (`</s>`), unchanged; for Gemma 4 `<turn|>`
+   (106) instead of its EOS `<eos>`, which after an answer costs the backbone 22 nats against about 0
+   for `<turn|>` and would inflate every Gemma loss and loss-based feature. The loader checks that the
+   ending is in the stop set.
+3. Ministral's tokenizer loads with `fix_mistral_regex=True`: transformers warns that the repo's
+   pre-tokenizer regex otherwise tokenizes incorrectly.
 
 ---
 

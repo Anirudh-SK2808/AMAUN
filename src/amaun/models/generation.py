@@ -67,8 +67,9 @@ def stop_token_ids(tokenizer: Any, model: Any | None = None) -> list[int]:
     The tokenizer's EOS first, then each EOS id the checkpoint's ``generation_config`` lists.
     Instruct checkpoints can end a turn with a token that is not the tokenizer's EOS (Gemma 4 E4B:
     tokenizer EOS 1, generation_config ``[1, 106, 50]``); stopping on the tokenizer's alone would let
-    the untrained backbone run past its answer to the token cap.  Training targets still end with
-    the tokenizer's EOS (``preprocess``), which is in this set.
+    the untrained backbone run past its answer to the token cap.  Training targets end with the
+    token the chat template closes a turn with (``preprocess.target_end_id``: Gemma 4's <turn|>,
+    else the tokenizer's EOS), which the loader checks is in this set.
     """
     ids: list[int] = []
     sources = (getattr(tokenizer, "eos_token_id", None),

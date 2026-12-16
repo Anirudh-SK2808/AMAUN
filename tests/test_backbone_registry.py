@@ -90,11 +90,20 @@ def test_dummy_and_real_entries_are_mode_checked():
 
 def test_actual_refuses_an_unpinned_revision():
     """FR-B3: checked when loading, so fetch_backbone.py can still resolve and fetch the sha."""
+    import dataclasses
+
     from amaun.models.backbone import _load
 
-    spec = BACKBONE_REGISTRY["gemma-4-e4b-it"]
-    assert spec.revision is None
+    spec = dataclasses.replace(BACKBONE_REGISTRY["gemma-4-e4b-it"], revision=None)
     cfg = ResolvedConfig(run_mode=RunMode.ACTUAL, backbone=spec, experiment_id="x", seed=0,
                          raw=_raw(backbone="gemma-4-e4b-it"), device="cpu")
     with pytest.raises(ConfigError, match="pinned"):
         _load(cfg)
+
+
+@pytest.mark.parametrize("name", ["qwen2.5-1.5b-instruct", "gemma-4-e4b-it", "ministral-3-8b-instruct"])
+def test_study2_backbones_are_pinned_to_a_full_commit_sha(name):
+    """T-11: every Study 2 backbone names the exact checkpoint its adapters are trained against."""
+    import re
+
+    assert re.fullmatch(r"[0-9a-f]{40}", BACKBONE_REGISTRY[name].revision or "")
