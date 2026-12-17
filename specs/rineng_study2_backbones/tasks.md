@@ -51,12 +51,14 @@ green. Each task names its requirements and its completion test.
 
 ## Day 1 on the H100 (not dummy tier)
 
-- [ ] T-11 Fetch and pin the three real revisions; load each; adapted-module count (E4B expected
+- [x] T-11 Fetch and pin the three real revisions; load each; adapted-module count (E4B expected
   258); one forward/backward; check Ministral's tokenizer loads with `AutoTokenizer`; record peak
   memory. Results go to the decision register.
   Done on the test VM, CPU (2026-12-17; `scripts/check_backbone.py`, D-032 "Real backbones"): both
   pinned and loaded offline; E4B 258 adapted modules (18 KV-shared layers), Ministral 238; towers
   unadapted; forward/backward with gradients on every LoRA B; Ministral's tokenizer loads with
   `AutoTokenizer` (`fix_mistral_regex=True`). Found and fixed: Ministral's dated default system
-  prompt (now a fixed system message), Gemma's target ending (now `<turn|>`). Open: GPU peak memory
-  on the H100 (`--batch-size 16 --seq-len 1024`).
+  prompt (now a fixed system message), Gemma's target ending (now `<turn|>`). GPU peak memory on the
+  test VM's H100 (2026-12-18, `--batch-size 16 --seq-len 1024`, D-034's memory rule): Qwen 8.0,
+  Gemma 25.2, Ministral 28.5 GiB max allocated; the chunked output loss matches the full-logit loss
+  on all three (exit 0). Re-run on the run host on day one.
