@@ -444,7 +444,7 @@ Implemented as `experiment.seeds: [int]` (list, no default) and
 `src/amaun/evaluation/stats.py`.
 
 For Study 2 the recommendation is adopted, with the primary comparison and the run-inclusion rules,
-by D-033 (proposed 2026-12-17).
+by D-033 (resolved 2026-12-17).
 
 ---
 
@@ -1075,8 +1075,8 @@ time available, not to this cap.
 
 ## D-033 — Study 2 reporting protocol: combining the nine runs (resolves D-012 for Study 2)
 
-**Status:** `PROPOSED` 2026-12-17, before any Study 2 run. Authors to review; it becomes `RESOLVED`
-on their review, and must be fixed before Study 2 reads a TEST row.
+**Status:** `RESOLVED` 2026-12-17 — approved by the authors before any Study 2 run (registered the
+same day as `PROPOSED`). Fixed before Study 2 reads a TEST row; any later change is a new entry.
 
 **Why.** D-012 (seeds and significance) was left open; D-031 fixed 3 seeds × 3 backbones but not how
 the runs are combined or which comparison carries the claim. Fixing both now, before any result,
@@ -1128,7 +1128,7 @@ Code: `src/amaun/analysis/study2_report.py`, `scripts/report_study2.py` (FR-SR.1
 | D-009 | primary_score not "accuracy" | PROVISIONAL | — |
 | D-010 | utility supervision cost | PROVISIONAL | budget |
 | D-011 | federated partition | **OPEN** | federated experiments |
-| D-012 | seeds / significance | **OPEN** | any claimed gain |
+| D-012 | seeds / significance | **OPEN** (resolved for Study 2 by D-033) | any claimed gain |
 | D-013 | fused-adapter storage | PROVISIONAL | — |
 | D-014 | adapter-count accounting | **OPEN** | efficiency claim |
 | D-015 | row→example adaptation (a `dialog_last_turn`, b `finqa_pre_table_post`/markdown, c `highest_score`) | RESOLVED 2026-09-22 (relayed attribution — see entry) | — |
@@ -1149,4 +1149,4 @@ Code: `src/amaun/analysis/study2_report.py`, `scripts/report_study2.py` (FR-SR.1
 | D-030 | ablations A1 / A3 / A6 / A7 / A8 / A12 of the finished run, against its measurements | RESOLVED 2026-10-26 | — |
 | D-031 | Study 2 scope for the RINENG revision (3 backbones × 3 seeds, 24 tasks, baselines, federated, speed-up, fallback) | RESOLVED 2026-12-17 (D-032 registered) | — |
 | D-032 | Study 2 design as implemented: task pool, criteria, amaun_v2, cap-aware rule, gate, CV, streams, baselines, federated, scoring path | RESOLVED 2026-12-17 (reviewed by the authors) | — |
-| D-033 | Study 2 reporting protocol: which runs count, seed aggregates, paired (task, seed) bootstrap, primary `amaun_v2` vs `always_separate` with TOST δ = 0.02 | PROPOSED 2026-12-17 | any Study 2 claim |
+| D-033 | Study 2 reporting protocol: which runs count, seed aggregates, paired (task, seed) bootstrap, primary `amaun_v2` vs `always_separate` with TOST δ = 0.02 | RESOLVED 2026-12-17 (approved by the authors) | — |

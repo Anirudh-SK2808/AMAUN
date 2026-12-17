@@ -89,7 +89,7 @@
   `report_study2.py` on the three: 3/3 included, every section built, streams (5 arms incl. O-LoRA,
   InfLoRA, SAPT) and federated (3 arms) compared over 3 seeds; Phase 5 comparisons empty for the same
   reason. The hand-built tests cover the numbers.
-- [ ] Authors review D-033; mark `RESOLVED`.
+- [x] Authors review D-033; mark `RESOLVED` (approved 2026-12-17, before any Study 2 run).
 - [x] `scripts/launch_study2.py`: the 9 runs + 3 federated phases as one queue over the GPU slots,
   longest first (Ministral, Gemma, Qwen; seed 1234 first), Qwen's federated chained to its study;
   restart-safe (done skipped, unfinished resumed, a live lock never doubled). *Test:*
