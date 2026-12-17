@@ -12,7 +12,11 @@ checkpoints, leakage order, scoring code -- is inherited unchanged):
   later seeds), ``amaun_v2`` decisions (C1, FR-S1), K independent SUPPORT draws of the reuse gate
   and the BACKBONE rule (C4, FR-S4.3), secondary margins (C2, FR-S2.3).
 - **Phase 6**: every configured arrival order x cap x policy (FR-SD.4), with compression at the cap
-  (C3): ``amaun_v2``'s cap-aware rule and the ``compress_val`` baseline rule.
+  (C3): ``amaun_v2``'s cap-aware rule and the ``compress_val`` baseline rule.  An order may be
+  limited to some seeds and backbones, and may run without the continual-LoRA baselines (D-034).
+- **Seeds per backbone** (D-034): a run whose (backbone, seed) is not registered in
+  ``study2.seeds_by_backbone`` (or, for the federated phase, ``study2.federated.seeds``) refuses to
+  start.
 
 Run: ``scripts/run_study2.py --config configs/experiments/study2.yaml --backbone <name> --seed <s>``.
 """
@@ -46,6 +50,8 @@ class StreamOrder:
     kind: str
     seeds: list[int] | None = None        # run only for these study seeds (None = every seed)
     tasks: list[str] | None = None        # ``fixed`` only
+    backbones: list[str] | None = None    # run only on these backbones (None = every backbone; D-034)
+    baselines: bool = True                # run the continual-LoRA baselines on this order (D-034)
 
     @classmethod
     def from_config(cls, item: Mapping[str, Any]) -> "StreamOrder":
@@ -54,7 +60,13 @@ class StreamOrder:
             raise PreconditionError(f"unknown stream order kind '{kind}'; expected one of {ORDER_KINDS}")
         return cls(name=str(item.get("name", kind)), kind=kind,
                    seeds=[int(s) for s in item["seeds"]] if item.get("seeds") is not None else None,
-                   tasks=list(item["tasks"]) if item.get("tasks") else None)
+                   tasks=list(item["tasks"]) if item.get("tasks") else None,
+                   backbones=[str(b) for b in item["backbones"]] if item.get("backbones") is not None else None,
+                   baselines=bool(item.get("baselines", True)))
+
+    def applies_to(self, *, seed: int, backbone: str) -> bool:
+        return ((self.seeds is None or seed in self.seeds)
+                and (self.backbones is None or backbone in self.backbones))
 
 
 @dataclass
@@ -70,6 +82,8 @@ class Study2Config:
     baselines: list[str] = field(default_factory=list)
     validation_top_k: int = 3
     draw_pool: int = 256
+    seeds_by_backbone: dict[str, list[int]] = field(default_factory=dict)   # D-034 (empty = no limit)
+    federated_seeds: list[int] | None = None                               # D-034 (None = every seed)
 
     @classmethod
     def from_config(cls, section: Mapping[str, Any]) -> "Study2Config":
@@ -88,13 +102,44 @@ class Study2Config:
             baselines=list(stream.get("baselines") or []),
             validation_top_k=int(compression.get("validation_top_k", 3)),
             draw_pool=int(section.get("reuse_gate_draw_pool", 256)),
+            seeds_by_backbone={str(b): [int(s) for s in seeds]
+                               for b, seeds in (section.get("seeds_by_backbone") or {}).items()},
+            federated_seeds=([int(s) for s in (section.get("federated") or {})["seeds"]]
+                             if (section.get("federated") or {}).get("seeds") is not None else None),
         )
+
+    def check_seed(self, backbone: str, seed: int) -> None:
+        """D-034: only registered (backbone, seed) runs; a backbone the map omits is not limited."""
+        registered = self.seeds_by_backbone.get(backbone)
+        if registered is not None and seed not in registered:
+            raise PreconditionError(
+                f"seed {seed} is not registered for backbone '{backbone}' (study2.seeds_by_backbone: "
+                f"{registered}; docs/decision_register.md D-034)")
+
+    def check_federated_seed(self, seed: int) -> None:
+        if self.federated_seeds is not None and seed not in self.federated_seeds:
+            raise PreconditionError(
+                f"the federated phase is registered for seeds {self.federated_seeds} only, not {seed} "
+                f"(study2.federated.seeds; docs/decision_register.md D-034)")
 
 
 class Study2(FullStudy):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.s2 = Study2Config.from_config(self.cfg.section("study2"))
+        self.s2.check_seed(self.cfg.backbone.name, self.cfg.seed)
+
+    def _fusion_checkpointing(self) -> bool:
+        """D-034: fusion + KD follows ``training.gradient_checkpointing`` like every other training loop."""
+        return bool(self.runner.train_cfg.gradient_checkpointing)
+
+    def _output_loss_chunk(self) -> int | None:
+        """D-034: fusion's task loss follows ``training.output_loss_chunk`` like every other training loop."""
+        return self.runner.train_cfg.output_loss_chunk
+
+    def active_orders(self) -> list[StreamOrder]:
+        """The stream orders this run executes (its seed and backbone; D-034)."""
+        return [o for o in self.s2.orders if o.applies_to(seed=self.cfg.seed, backbone=self.cfg.backbone.name)]
 
     # -- Phase 5: how many FUSE options (FR-SD.3) -----------------------------------------
     def fuse_k(self, n_candidates: int) -> int:
@@ -147,9 +192,7 @@ class Study2(FullStudy):
                 add("P5", "gen_example", t, 2 * pool, "draw pool: backbone and temporary adapter")
                 add("P5", "loss_example", t, draws * (n + 1) * probe_n, "gate features per draw")
         k_val = self.s2.validation_top_k
-        for order in self.s2.orders:
-            if order.seeds is not None and self.cfg.seed not in order.seeds:
-                continue
+        for order in self.active_orders():
             sequence = self.stream_order(order)
             for policy in self.s2.stream_policies:
                 for cap in self.s2.stream_caps:
@@ -169,7 +212,7 @@ class Study2(FullStudy):
                                 add("P6", "fusion_step", t, (fusions + 1) * steps, "cap event fusions")
                                 add("P6", "gen_example", t, (fusions * 3 + 2) * self._examples("label", t),
                                     "cap event VALIDATION / re-evaluation")
-            for _method in self.s2.baselines:
+            for _method in (self.s2.baselines if order.baselines else []):
                 for t in sequence:
                     add("P6", "train_step", t, self._training_steps(t), f"{_method} branch")
                     add("P6", "gen_example", t, 2 * self._examples("test", t), f"{_method} arrival + final TEST")
@@ -310,9 +353,7 @@ class Study2(FullStudy):
         from amaun.continual.sequential_stream import run_stream
 
         runs: dict[str, Any] = {}
-        for order in self.s2.orders:
-            if order.seeds is not None and self.cfg.seed not in order.seeds:
-                continue
+        for order in self.active_orders():
             sequence = self.stream_order(order)
             for policy in self.s2.stream_policies:
                 for cap in self.s2.stream_caps:
@@ -330,7 +371,7 @@ class Study2(FullStudy):
                         continue
                     runs[name]["order_name"] = order.name
                     self._write(f"stream_{name}.json", runs[name])
-            for baseline in self.s2.baselines:
+            for baseline in (self.s2.baselines if order.baselines else []):
                 name = f"{order.name}_{baseline}"
                 key = f"P6:{name}"
                 try:
@@ -352,6 +393,7 @@ class Study2(FullStudy):
     def run_federated(self) -> dict[str, Any]:
         """Phases 0-4 of this backbone and seed (reused when already done), then every configured
         federated setting (``study2.federated``).  Entry point: scripts/run_federated_study2.py."""
+        self.s2.check_federated_seed(self.cfg.seed)
         self._restore("all")
         for phase, function in (("P0", self.phase0_preflight), ("P1", self.phase1_seeds),
                                 ("P2", self.phase2_fusion_selection), ("P3", self.phase3_supervision),

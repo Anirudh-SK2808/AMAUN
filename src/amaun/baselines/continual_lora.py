@@ -51,6 +51,8 @@ from amaun.errors import ConfigError
 from amaun.fusion.fused_module import FusedLoRALinear
 from amaun.fusion.layerwise import FusionConfig, build_fused_model, teardown_fused_model
 from amaun.models.backbone import assert_fingerprint_unchanged
+from amaun.training.checkpointing import checkpointing
+from amaun.training.output_loss import lm_loss
 from amaun.training.lora_trainer import _build_scheduler
 from amaun.utils.logging import get_logger
 from amaun.utils.resources import cleanup
@@ -140,6 +142,18 @@ def _batches(study: Any, task_id: str, seed: int):
         loader.plan = BatchPlan(batch_size=loader.plan.batch_size, shuffle=True, seed=seed + epoch)
 
 
+def _task_loss(model: nn.Module, batch: Any, train_cfg: Any, routed: "RoutedModel | None" = None) -> torch.Tensor:
+    """A branch's task loss: the model's own loss, or with ``training.output_loss_chunk`` the
+    chunked output layer + loss (the same mean over the same answer positions; D-034).  SAPT's
+    router weights are set from the prompt tokens first, exactly as ``routed(...)`` sets them."""
+    if not train_cfg.output_loss_chunk:
+        return (routed or model)(input_ids=batch.input_ids, attention_mask=batch.attention_mask,
+                                 labels=batch.labels).loss
+    if routed is not None:
+        routed.set_weights(batch.input_ids, batch.attention_mask, batch.labels)
+    return lm_loss(model, batch, chunk=train_cfg.output_loss_chunk)
+
+
 def train_branch(study: Any, task_id: str, past: Sequence[AdapterDelta], init: AdapterDelta, *,
                  train_a: bool = True, extra_loss: Callable[[Any], torch.Tensor] | None = None,
                  extra_params: Sequence[nn.Parameter] = (), before_step: Callable[[Any], None] | None = None,
@@ -173,26 +187,25 @@ def train_branch(study: Any, task_id: str, past: Sequence[AdapterDelta], init: A
         scheduler = _build_scheduler(optimizer, train_cfg, steps)
         batches = _batches(study, task_id, seed=study.cfg.seed + _seed(init.adapter_id) % 10_000)
         backbone.model.train()
-        for _ in range(steps):
-            optimizer.zero_grad(set_to_none=True)
-            total = 0.0
-            for _ in range(train_cfg.gradient_accumulation_steps):
-                batch = next(batches).to(backbone.device)
-                if batch_hook is not None:
-                    batch_hook(batch)
-                out = backbone.model(input_ids=batch.input_ids, attention_mask=batch.attention_mask,
-                                     labels=batch.labels)
-                loss = out.loss
-                if extra_loss is not None:
-                    loss = loss + extra_loss(state)
-                (loss / train_cfg.gradient_accumulation_steps).backward()
-                total += float(loss.detach()) / train_cfg.gradient_accumulation_steps
-            torch.nn.utils.clip_grad_norm_(params, train_cfg.max_grad_norm)
-            if before_step is not None:
-                before_step(state)
-            optimizer.step()
-            scheduler.step()
-            losses.append(total)
+        with checkpointing(backbone.model, train_cfg.gradient_checkpointing):     # D-034
+            for _ in range(steps):
+                optimizer.zero_grad(set_to_none=True)
+                total = 0.0
+                for _ in range(train_cfg.gradient_accumulation_steps):
+                    batch = next(batches).to(backbone.device)
+                    if batch_hook is not None:
+                        batch_hook(batch)
+                    loss = _task_loss(backbone.model, batch, train_cfg)
+                    if extra_loss is not None:
+                        loss = loss + extra_loss(state)
+                    (loss / train_cfg.gradient_accumulation_steps).backward()
+                    total += float(loss.detach()) / train_cfg.gradient_accumulation_steps
+                torch.nn.utils.clip_grad_norm_(params, train_cfg.max_grad_norm)
+                if before_step is not None:
+                    before_step(state)
+                optimizer.step()
+                scheduler.step()
+                losses.append(total)
         backbone.model.eval()
         trained = AdapterDelta(layers={key: LayerDelta(A=module.component_A(last).detach().cpu().clone(),
                                                        B=module.component_B(last).detach().cpu().clone(),
@@ -682,18 +695,19 @@ def _sapt_train(study: Any, task_id: str, routed: RoutedModel, block_params: Seq
     batches = _batches(study, task_id, seed=study.cfg.seed + _seed(branch_id) % 10_000)
     start, losses = time.perf_counter(), []
     backbone.model.train()
-    for _ in range(steps):
-        optimizer.zero_grad(set_to_none=True)
-        total = 0.0
-        for _ in range(train_cfg.gradient_accumulation_steps):
-            batch = next(batches).to(backbone.device)
-            out = routed(input_ids=batch.input_ids, attention_mask=batch.attention_mask, labels=batch.labels)
-            (out.loss / train_cfg.gradient_accumulation_steps).backward()
-            total += float(out.loss.detach()) / train_cfg.gradient_accumulation_steps
-        torch.nn.utils.clip_grad_norm_(params + [router.query, *router.keys], train_cfg.max_grad_norm)
-        optimizer.step()
-        scheduler.step()
-        losses.append(total)
+    with checkpointing(backbone.model, train_cfg.gradient_checkpointing):         # D-034
+        for _ in range(steps):
+            optimizer.zero_grad(set_to_none=True)
+            total = 0.0
+            for _ in range(train_cfg.gradient_accumulation_steps):
+                batch = next(batches).to(backbone.device)
+                loss = _task_loss(backbone.model, batch, train_cfg, routed=routed)
+                (loss / train_cfg.gradient_accumulation_steps).backward()
+                total += float(loss.detach()) / train_cfg.gradient_accumulation_steps
+            torch.nn.utils.clip_grad_norm_(params + [router.query, *router.keys], train_cfg.max_grad_norm)
+            optimizer.step()
+            scheduler.step()
+            losses.append(total)
     backbone.model.eval()
     last = len(routed.modules[next(iter(routed.modules))].scalings) - 1
     trained = AdapterDelta(layers={key: LayerDelta(A=m.component_A(last).detach().cpu().clone(),

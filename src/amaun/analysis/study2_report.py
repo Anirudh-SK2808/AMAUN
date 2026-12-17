@@ -35,6 +35,7 @@ BOOTSTRAP = 10_000
 #: Keys that legitimately differ between the runs of one design (D-033 rule 2); the overrides block
 #: is inert once resolved (its effect is in the resolved keys).
 DESIGN_IGNORED = ("experiment_id", "model.backbone", "run_mode_overrides")
+MIN_SEEDS = 3                     # D-012 / D-033 rule 4
 
 PHASE5_METRICS = ("decision_correct", "acceptable", "mean_quality_shortfall", "mean_cost_excess_bytes",
                   "mean_cost_excess_training_seconds", "mean_forgetting", "max_forgetting",
@@ -149,6 +150,9 @@ def check_runs(runs: Sequence[Run], *, run_mode: str, ignored: Sequence[str] = D
         if run.design_hash != reference and reference_run is not None:
             keys = _differing_keys(_without(run.config, ignored), _without(reference_run.config, ignored))
             run.excluded.append(f"design differs from the other runs at: {', '.join(keys[:8])}")
+        registered = registered_seeds(run.config).get(run.backbone)
+        if registered is not None and run.seed not in registered:
+            run.excluded.append(f"seed {run.seed} is not registered for {run.backbone} (D-034)")
     for key in {(r.backbone, r.seed) for r in runs}:
         healthy = [r for r in runs if (r.backbone, r.seed) == key and not r.excluded]
         for run in healthy[1:]:
@@ -163,12 +167,20 @@ def check_runs(runs: Sequence[Run], *, run_mode: str, ignored: Sequence[str] = D
             return "included" + (f" (+{len(found) - 1} excluded)" if len(found) > 1 else "")
         return "excluded: " + "; ".join(found[0].excluded)
 
-    backbones = sorted({r.backbone for r in runs})
+    registration = registered_seeds(reference_run.config) if reference_run is not None else {}
+    backbones = sorted({r.backbone for r in runs} | set(registration))
     seeds = sorted({int(s) for r in runs for s in ((r.config.get("experiment") or {}).get("seeds") or [])}
-                   | {r.seed for r in runs})
-    grid = {b: {str(s): cell(b, s) for s in seeds} for b in backbones}
+                   | {r.seed for r in runs} | {s for v in registration.values() for s in v})
+
+    def expected(backbone: str, seed: int) -> str:
+        if backbone in registration and seed not in registration[backbone]:
+            found = [r for r in runs if r.backbone == backbone and r.seed == seed]
+            return "not registered" + (f" ({len(found)} run(s) excluded)" if found else "")
+        return cell(backbone, seed)
+
+    grid = {b: {str(s): expected(b, s) for s in seeds} for b in backbones}
     return {"run_mode": run_mode, "design_hash": reference, "ignored_keys": list(ignored),
-            "grid": grid, "expected_seeds": seeds,
+            "grid": grid, "expected_seeds": seeds, "registered_seeds": registration,
             "runs": [{"path": str(r.path), "backbone": r.backbone, "seed": r.seed, "config_hash": r.config_hash,
                       "design_hash": r.design_hash, "included": not r.excluded, "excluded": r.excluded}
                      for r in runs]}
@@ -181,13 +193,31 @@ def _by_backbone(runs: Sequence[Run]) -> dict[str, list[Run]]:
     return out
 
 
+def registered_seeds(config: Mapping[str, Any]) -> dict[str, list[int]]:
+    """D-034: the seeds registered per backbone (empty when the config registers none)."""
+    return {str(b): [int(s) for s in seeds]
+            for b, seeds in ((config.get("study2") or {}).get("seeds_by_backbone") or {}).items()}
+
+
+def federated_seeds(config: Mapping[str, Any]) -> list[int] | None:
+    seeds = ((config.get("study2") or {}).get("federated") or {}).get("seeds")
+    return None if seeds is None else [int(s) for s in seeds]
+
+
+def min_seeds(n_registered: int | None) -> int:
+    """D-033 rule 4 asks for 3 seeds; D-034 registers a backbone with fewer, whose comparisons then
+    resample tasks within its seed(s).  The threshold follows the registration, never the runs that
+    happened to finish, so a missing seed still refuses a 3-seed backbone's comparison."""
+    return MIN_SEEDS if n_registered is None else max(1, min(MIN_SEEDS, n_registered))
+
+
 def _agg(values: Sequence[float]) -> dict[str, Any] | None:
     values = [float(v) for v in values if v is not None]
     if not values:
         return None
     out = aggregate_seeds(values).as_dict()
     if out["n"] == 1:
-        out["note"] = "one run: no dispersion estimate, not compared"
+        out["note"] = "one run: no dispersion estimate"
     return out
 
 
@@ -197,12 +227,15 @@ def _agg(values: Sequence[float]) -> dict[str, Any] | None:
 
 
 def paired(name_a: str, name_b: str, a: Mapping[tuple[str, int], float], b: Mapping[tuple[str, int], float], *,
-           resamples: int, tost_delta: float | None = None) -> dict[str, Any]:
-    """``compare_arms`` at 95 %, plus TOST from the same resamples at 90 % when ``tost_delta`` is set."""
+           resamples: int, tost_delta: float | None = None, min_seeds: int = MIN_SEEDS) -> dict[str, Any]:
+    """``compare_arms`` at 95 %, plus TOST from the same resamples at 90 % when ``tost_delta`` is set.
+    Below 3 registered seeds (D-034) the pairs are the tasks of that seed, and the result says so."""
     try:
-        result = compare_arms(name_a, name_b, a, b, n_bootstrap=resamples, alpha=0.05).as_dict()
+        result = compare_arms(name_a, name_b, a, b, n_bootstrap=resamples, alpha=0.05, min_seeds=min_seeds).as_dict()
+        if min_seeds < MIN_SEEDS:
+            result["resampling"] = f"tasks within {min_seeds} registered seed(s) (D-034); no seed variance"
         if tost_delta is not None:
-            ci90 = compare_arms(name_a, name_b, a, b, n_bootstrap=resamples, alpha=0.10)
+            ci90 = compare_arms(name_a, name_b, a, b, n_bootstrap=resamples, alpha=0.10, min_seeds=min_seeds)
             result["tost"] = {"delta": tost_delta, "ci90": [ci90.ci_low, ci90.ci_high],
                               "equivalent": -tost_delta < ci90.ci_low and ci90.ci_high < tost_delta}
         return result
@@ -242,6 +275,11 @@ def phase5_values(run: Run, payloads: Mapping[str, Mapping[str, Any]], *, cap: s
         out[task] = {"quality": float(option["new_task_score"]) / scale, "bytes": float(option["stored_bytes"]),
                      "forgetting": float(row.get("forgetting") or 0.0)}
     return out
+
+
+def _threshold(runs: Sequence[Run], backbone: str) -> int:
+    registration = registered_seeds(runs[0].config) if runs else {}
+    return min_seeds(len(registration[backbone]) if backbone in registration else None)
 
 
 def phase5(runs: Sequence[Run], *, resamples: int) -> dict[str, Any]:
@@ -285,7 +323,8 @@ def phase5(runs: Sequence[Run], *, resamples: int) -> dict[str, Any]:
                               "acceptable": _agg([_mean(a for _, a in rows) for rows in by_seed.values()])}
                      for policy, by_seed in pols.items()}
             for margin, pols in sens.items()}
-        comparisons[backbone] = _phase5_comparisons(values, resamples=resamples)
+        comparisons[backbone] = _phase5_comparisons(values, resamples=resamples,
+                                                    min_seeds=_threshold(runs, backbone))
     comparisons["pooled_over_backbones"] = _phase5_comparisons(pooled_values, resamples=resamples)
     comparisons["pooled_over_backbones"]["note"] = "secondary (D-033 rule 5): pairs keyed by backbone and task"
     return {"tables": tables, "comparisons": comparisons, "sensitivity_margins": sensitivity,
@@ -293,7 +332,7 @@ def phase5(runs: Sequence[Run], *, resamples: int) -> dict[str, Any]:
 
 
 def _phase5_comparisons(values: Mapping[tuple[str, str], Mapping[tuple[str, int], Mapping[str, float]]], *,
-                        resamples: int) -> dict[str, Any]:
+                        resamples: int, min_seeds: int = MIN_SEEDS) -> dict[str, Any]:
     out: dict[str, Any] = {"primary": None, "secondary": {}}
     caps = sorted({cap for cap, _ in values})
     for cap in caps:
@@ -306,10 +345,12 @@ def _phase5_comparisons(values: Mapping[tuple[str, str], Mapping[tuple[str, int]
             pick = lambda d, k: {key: v[k] for key, v in d.items()}      # noqa: E731
             primary = cap == "no_cap" and policy == REFERENCE
             row = {"quality": paired(PRIMARY, policy, pick(mine, "quality"), pick(theirs, "quality"),
-                                     resamples=resamples, tost_delta=TOST_DELTA if primary else None),
-                   "bytes": paired(PRIMARY, policy, pick(mine, "bytes"), pick(theirs, "bytes"), resamples=resamples),
+                                     resamples=resamples, tost_delta=TOST_DELTA if primary else None,
+                                     min_seeds=min_seeds),
+                   "bytes": paired(PRIMARY, policy, pick(mine, "bytes"), pick(theirs, "bytes"), resamples=resamples,
+                                   min_seeds=min_seeds),
                    "forgetting": paired(PRIMARY, policy, pick(mine, "forgetting"), pick(theirs, "forgetting"),
-                                        resamples=resamples)}
+                                        resamples=resamples, min_seeds=min_seeds)}
             if primary:
                 out["primary"] = {"comparison": f"{PRIMARY} vs {REFERENCE}, no cap", **row}
             out["secondary"].setdefault(cap, {})[policy] = row
@@ -518,7 +559,8 @@ def streams(runs: Sequence[Run], *, resamples: int) -> dict[str, Any]:
         for (order, cap, arm), cell in sorted(cells.items()):
             table.setdefault(order, {}).setdefault(cap, {})[arm] = {m: _agg(v) for m, v in cell.items()}
         tables[backbone] = {"orders": table, "test_scoring": {o: sorted(s) for o, s in scoring.items()}}
-        comparisons[backbone] = _stream_comparisons(finals, resamples=resamples)
+        comparisons[backbone] = _stream_comparisons(finals, resamples=resamples,
+                                                    min_seeds=_threshold(runs, backbone))
     return {"tables": tables, "comparisons": comparisons,
             "scale": (f"(final score - other arm's) / |{REFERENCE}'s final score| per (task, seed), random order; "
                       "baselines (no cap) are compared with the no-cap arms")}
@@ -528,7 +570,8 @@ def _scaled(values: Mapping[tuple[str, int], float], reference: Mapping[tuple[st
     return {key: v / (abs(reference[key]) if reference.get(key) else 1.0) for key, v in values.items()}
 
 
-def _stream_comparisons(finals: Mapping[tuple[str, str], Mapping[tuple[str, int], float]], *, resamples: int) -> dict[str, Any]:
+def _stream_comparisons(finals: Mapping[tuple[str, str], Mapping[tuple[str, int], float]], *, resamples: int,
+                        min_seeds: int = MIN_SEEDS) -> dict[str, Any]:
     out: dict[str, Any] = {}
     reference = finals.get(("no_cap", REFERENCE)) or {}
     for (cap, arm), mine in sorted(finals.items()):
@@ -538,6 +581,7 @@ def _stream_comparisons(finals: Mapping[tuple[str, str], Mapping[tuple[str, int]
             if other == PRIMARY or other_cap != cap:
                 continue
             out.setdefault(cap, {})[other] = paired(PRIMARY, other, _scaled(mine, reference), _scaled(theirs, reference),
+                                                    min_seeds=min_seeds,
                                                     resamples=resamples)
     return out
 
@@ -551,6 +595,8 @@ def federated(runs: Sequence[Run], *, resamples: int) -> dict[str, Any]:
     tables: dict[str, Any] = {}
     comparisons: dict[str, Any] = {}
     failures: dict[str, Any] = {}
+    registered = federated_seeds(runs[0].config) if runs else None
+    threshold = min_seeds(len(registered) if registered is not None else None)
     for backbone, group in _by_backbone(runs).items():
         cells: dict[tuple[str, str], dict[str, list[float]]] = {}
         finals: dict[tuple[str, str], dict[tuple[str, int], float]] = {}
@@ -591,7 +637,7 @@ def federated(runs: Sequence[Run], *, resamples: int) -> dict[str, Any]:
                 if (name, other) in finals:
                     out.setdefault(name, {})[other] = paired("gated", other, _scaled(mine, reference),
                                                              _scaled(finals[(name, other)], reference),
-                                                             resamples=resamples)
+                                                             resamples=resamples, min_seeds=threshold)
         comparisons[backbone] = out
     return {"tables": tables, "comparisons": comparisons, "failures": failures,
             "scale": f"(final score - other arm's) / |{FEDERATED_REFERENCE} arm's| per (client/task, seed)"}

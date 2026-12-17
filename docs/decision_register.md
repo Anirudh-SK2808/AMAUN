@@ -854,6 +854,7 @@ reported in `docs/l4_full_study_ablations.md`, separately from the run's verdict
 **Status:** `RESOLVED` 2026-12-17 — its condition is met: the full Study 2 design, including the task
 pool and the scoring path, was registered as D-032 before Study 2 read any TEST row (recorded
 2026-12-16 as `PROVISIONAL`, from user decisions made before any Study 2 code, run or measurement).
+Seeds, orders, baselines and federated seeds amended by D-034 (2026-12-17).
 
 **Why.** The reviews of RINENG-D-26-27171 (R1, R3) object that the learned utility never ranked a
 fusion above τu, that the evaluation has one backbone and four eligible tasks, and that
@@ -894,7 +895,8 @@ before use.
 ## D-032 — Study 2 design as implemented (registered)
 
 **Status:** `RESOLVED` 2026-12-17 — reviewed by the authors and registered before any Study 2 run
-or TEST read (written with the code 2026-12-16 as `PROVISIONAL`). What remains for the run host
+or TEST read (written with the code 2026-12-16 as `PROVISIONAL`). Stream policies, adversarial orders, baselines
+per order and the gate draws amended by D-034. What remains for the run host
 applies this entry without changing it: the vLLM validation of Gemma 4 and Ministral 3 under the
 noise-referenced rule, GPU peak memory, and the day-one projection with the D-031 fallback. Config:
 `configs/experiments/study2.yaml`. Specs: `specs/rineng_study2/`, `specs/rineng_study2_backbones/`.
@@ -1111,6 +1113,138 @@ Code: `src/amaun/analysis/study2_report.py`, `scripts/report_study2.py` (FR-SR.1
 7. **Fallback disclosure.** A seed that ran under the registered FUSE fallback is flagged, and FUSE
    shares are computed on measured options only.
 
+Rule 4's seed threshold is amended by D-034 (backbones registered with one seed).
+
+---
+
+## D-034 — Study 2 reduced to what the review asks for (amends D-031, D-032, D-033)
+
+**Status:** `RESOLVED` 2026-12-17 — decided by the authors before any Study 2 run or TEST read.
+
+**Why.** The registered design projected to about 736 dedicated-H100 hours (about 15 days on two
+H100s). Mapped point by point against the reviews of RINENG-D-26-27171, several parts answer no
+review point: repeated seeds (D-012 and D-031 chose them; no reviewer asked), adversarial orders
+on every backbone, the baselines on the adversarial orders, two Study 1 rules in the streams, and
+twice the gate draws a frequency needs. Cutting those keeps every review point.
+
+**Decided.**
+
+| Cut | Was | Now | Review point it still answers |
+|---|---|---|---|
+| Seeds | 3 per backbone | Qwen2.5-1.5B 1234, 2345, 3456; Gemma 4 E4B and Ministral 3 8B 1234 only | None asked for seeds; three where they are cheap measure seed-to-seed spread |
+| Adversarial orders | `related_first`, `unrelated_first` on seed 1234 of every backbone | Qwen2.5-1.5B seed 1234 only | R3-8 "several arrival orders": Qwen has five (three random, two adversarial) |
+| Continual-LoRA baselines | every order | the random order of every run, not the adversarial orders | R1-1 / R1 list 1: O-LoRA, InfLoRA, SAPT compared on every backbone |
+| Stream policies | `amaun_v2`, `amaun`, `always_separate`, `probe_rule`, `fixed_rule`, `compress_val` | without `probe_rule` and `fixed_rule` (both stay in Phase 5, where they cost nothing) | R3-8 (`amaun` vs `amaun_v2`), R3-9 / R3 list 6 (`compress_val`) |
+| Reuse-gate draws | K = 20 | K = 10 | R3-9 / R3 list 9: how often the choice changes across independent draws |
+| Federated | 3 seeds | seed 1234 only; all 12 settings (4 and 8 clients, α 0.1 and 1.0, three arms) | R1-5 (multi-client, non-IID, communication), R1 Discussion (scalability) |
+
+**Kept unchanged, because each answers a point:** three backbones of different architectures and
+scales (R1-2); the 24-task streams (R1, longer sequences); 12 held-out tasks in three strata and
+the full FUSE grid (R1-4, R3-5); about 162 supervision merges and the sensitivity analyses (R1-3);
+both-role nested CV (R3-2); 64 probe examples and the tie-break (R3-9); the cap of 8 with
+`compress_val` and scores after each compression event (R3-9); TEST sizes 300 / 150 (R3-4's
+equivalence margin needs the interval width); per-action time and memory on dedicated GPUs (R3-7,
+"comparable conditions"); the 240 h per-run cap and the fallback (D-031, unchanged).
+
+**Projection.** About 216 dedicated-H100 hours (Qwen 57, Gemma 48, Ministral 94, federated 16),
+about 4½ days on two, before gradient checkpointing (about 245 with it, below); from the counted workload priced with Study 1's measured L4 costs, Gemma and
+Ministral at 2.7× and 5.3× Qwen (estimated from size, not measured). The day-one projection
+replaces it.
+
+**Amendment to D-033 rule 4.** The seed threshold follows the registration: 3 for Qwen2.5-1.5B; for
+a backbone registered with one seed the pairs are its held-out tasks within that seed, and every
+such result is labelled "no seed variance". A missing seed of a 3-seed backbone still refuses its
+comparison. The pooled row (secondary) keeps the 3-seed rule.
+
+**Memory at the registered training settings (measured 2026-12-17, test VM, one forward and
+backward of 896 tokens, 768 prompt + 128 answer, scaled to batch 16; loss identical in every
+variant).** LoRA keeps the gradients and optimiser states small (18.5M / 34.9M / 44.6M trainable
+parameters), but backpropagation to the adapters in every layer stores every layer's activations,
+as in full fine-tuning; PEFT also keeps the adapters in fp32 and casts each adapted input to fp32,
+and the logits cover the full vocabulary at every prompt position.
+
+| GiB at batch 16 | Qwen2.5-1.5B | Gemma 4 E4B | Ministral 3 8B |
+|---|---|---|---|
+| Weights | 2.9 | 14.9 | 16.8 |
+| Registered (no checkpointing, fp32 adapters, full logits) | 73 | 184 | 176 |
+| Logits on answer positions only (same values) | 68 | 170 | 171 |
+| bf16 adapters (changes the numerics) | 59 | 157 | 140 |
+| Gradient checkpointing (same gradients) | 12 | 40 | 28 |
+| Gradient checkpointing + answer-only logits | 8 | 26 | 27 |
+
+The registered settings (D-032: batch 16, no gradient checkpointing) do not fit Gemma or Ministral
+on an 80 GB H100, and leave Qwen no room for the vLLM server on the same GPU.
+
+**Memory rule (authors, 2026-12-17): gradient checkpointing on every backbone and every training
+loop** (`training.gradient_checkpointing: true`) — the adapters' training, fusion + KD, and the
+O-LoRA, InfLoRA and SAPT branch training, which now honour the flag through
+`amaun.training.checkpointing` (Study 1's paths unchanged: `DecisionStudy._fusion_checkpointing` is
+off, `Study2`'s follows the flag). Batch 16 and every other training setting are unchanged; the
+gradients are the same (`tests/test_gradient_checkpointing.py`: plain LoRA, fused branches, SAPT's
+routed model with its router, fusion + KD, on the three dummy architectures). Measured directly at
+batch 16 on the test VM (2026-12-18, peak reserved): 13.3 / 42.5 / 28.8 GiB on the 768 + 128 rows
+(the table's shape), but the longform task's 256 + 512 rows peak at 19.6 / 52.0 / 34.3 GiB, because
+its 512 answer positions each carry a full-vocabulary fp32 loss (Gemma's vocabulary is 262k). Beside
+the vLLM server (0.35 of the GPU, 27.9 GiB) Gemma was about 1 GiB over an 80 GB H100 on longform.
+Checkpointing cannot help there: the output layer (the projection onto the vocabulary) and the loss
+come after the last decoder layer, outside every checkpoint. Measured split of Gemma's longform step
+(51.0 GiB): weights 14.9, checkpointed decoder layers 8.0, output layer + loss on answer positions
+23.6, output layer on prompt positions 4.5 (Qwen 2.9 / 3.9 / 11.1 / 1.3; Ministral 16.8 / 9.1 / 6.5 / 1.1).
+
+**Memory rule, second part (authors, 2026-12-18): the output layer + task loss in chunks of answer
+positions** (`training.output_loss_chunk: 1024`, `amaun.training.output_loss`). The model runs as
+usual but its output layer is handed one position; the final hidden state is kept, and the output
+layer, the model's own logit post-processing (Gemma's soft-capping at 30) and the cross-entropy run
+on 1 024 answer positions at a time, each chunk recomputed in the backward pass. Prompt positions
+get no logits. The loss is the same mean over the same positions, up to floating-point summation
+order; a model whose logits are post-processed in another way (`logit_scale`, `logits_scaling`) is
+refused. Every Study 2 training loop uses it: the adapters' training, fusion's task loss (KD runs on
+two-row retention batches and is unchanged), O-LoRA, InfLoRA and SAPT (whose router weights are set
+from the prompt tokens first, as before), and the preflight's training check. Study 1 is unchanged:
+the key is absent from its configs, and `DecisionStudy._output_loss_chunk` is None.
+Peak reserved GiB at batch 16 with both parts, test VM H100 (2026-12-18), full logits → chunked:
+
+| Rows (prompt + answer) | Qwen2.5-1.5B | Gemma 4 E4B | Ministral 3 8B |
+|---|---|---|---|
+| 256 + 512 (longform) | 19.6 → 7.0 | 51.6 → 23.2 | 34.1 → 26.2 |
+| 768 + 128 (billsum, sum, domain) | 13.5 → 7.7 | 42.7 → 24.4 | 29.3 → 27.7 |
+| 512 + 256 (instr) | 13.7 → 7.0 | 41.7 → 23.2 | 29.0 → 26.2 |
+| 512 + 512 (`check_backbone.py`, no task) | 21.0 → 8.2 | 56.5 → 25.4 | 36.0 → 28.8 |
+
+With the vLLM server beside it, the worst case is Gemma at about 25 + 28 GiB of the 79.6 GiB card.
+Chunks of 512 used the same memory as 1 024. Losses agree to 6 digits on every row shape and
+backbone. Gradients on the real bf16 checkpoints (4 rows, 288 + 512, eval mode, random adapters)
+differ from the full-logit path by 0.4 / 2.1 / 0.3 % (Qwen / Gemma / Ministral; cosine ≥ 0.99987),
+the same as repeating the full-logit step itself (GPU nondeterminism: 0.2 / 1.4 / 0.4 %) and below
+splitting the batch into halves (1.0 / 28.8 / 1.2 %) or changing the dropout seed (7.7 / 109 / 12 %).
+Gemma's large batch-split figure is Gemma's, not the change's: it is the same with checkpointing
+off; another row's content never changes a row's logits (exactly 0.0), while the batch size changes
+the fp32 LoRA matmuls' kernels and Gemma amplifies that rounding (a row's logits alone vs in a batch
+of 4 on real text: max 7.0, greedy argmax 99.9 % the same; Qwen max 0.44). Step time was unchanged
+within the shared GPU's noise (one Gemma longform timing 34 % slower against its own reference, but
+equal to the same-length instr rows), so the projection stays about 245 dedicated-H100 hours
+(235–255), to be re-timed on day one.
+Tests: `tests/test_output_loss.py` (26: loss and gradients against the full-logit path and the model's
+own loss on the three dummy architectures, chunk 1, 3 and 1 024; Gemma's soft-capping; unsupported
+scaling refused; the output layer sees only answer positions, one chunk at a time; fused branches;
+SAPT with its router; one fusion step; fusion + KD end to end; the adapter trainer end to end; Study 1
+off). `scripts/check_backbone.py` checks the match on each real checkpoint (exit 1 if not) and
+measures the training shape with both parts.
+
+Cost of the first part: +20–40 % per training step (single-step timings on the shared GPU), about
+245 dedicated-H100 hours in all instead of 216 (235–255). Not adopted: micro-batching (the loss would
+average per micro-batch rather than over the batch), bf16 adapters (changes the training numerics), a
+larger batch (training length is set in epochs, so a larger batch halves the updates without halving
+the compute), and lowering Gemma's vLLM share to 0.30 (it would have left about 3 GiB spare).
+
+**Code.** `study2.seeds_by_backbone` and `study2.federated.seeds` (a run not registered refuses to
+start); per-order `backbones` and `baselines` keys; `scripts/launch_study2.py` plans the registered
+runs only (5 studies and 1 federated phase); `scripts/report_study2.py` builds its grid from the
+registration and applies the threshold above; `amaun.training.checkpointing` and
+`amaun.training.output_loss` (`training.output_loss_chunk`) carry the memory rule. Tests:
+`tests/test_study2_registration.py`, `tests/test_study2_report.py`, `tests/test_launch_study2.py`,
+`tests/test_gradient_checkpointing.py`, `tests/test_output_loss.py`.
+
 ---
 
 ## Summary
@@ -1149,4 +1283,5 @@ Code: `src/amaun/analysis/study2_report.py`, `scripts/report_study2.py` (FR-SR.1
 | D-030 | ablations A1 / A3 / A6 / A7 / A8 / A12 of the finished run, against its measurements | RESOLVED 2026-10-26 | — |
 | D-031 | Study 2 scope for the RINENG revision (3 backbones × 3 seeds, 24 tasks, baselines, federated, speed-up, fallback) | RESOLVED 2026-12-17 (D-032 registered) | — |
 | D-032 | Study 2 design as implemented: task pool, criteria, amaun_v2, cap-aware rule, gate, CV, streams, baselines, federated, scoring path | RESOLVED 2026-12-17 (reviewed by the authors) | — |
-| D-033 | Study 2 reporting protocol: which runs count, seed aggregates, paired (task, seed) bootstrap, primary `amaun_v2` vs `always_separate` with TOST δ = 0.02 | RESOLVED 2026-12-17 (approved by the authors) | — |
+| D-033 | Study 2 reporting protocol: which runs count, seed aggregates, paired (task, seed) bootstrap, primary `amaun_v2` vs `always_separate` with TOST δ = 0.02 | RESOLVED 2026-12-17 (approved by the authors; rule 4 amended by D-034) | — |
+| D-034 | Study 2 reduced to the review's points: seeds per backbone (Qwen 3, Gemma and Ministral 1), adversarial orders on Qwen only, baselines on the random order, 4 stream policies, K = 10, federated seed 1234; memory rule: gradient checkpointing and the output loss in chunks | RESOLVED 2026-12-17 (decided by the authors; memory rule's second part 2026-12-18) | — |

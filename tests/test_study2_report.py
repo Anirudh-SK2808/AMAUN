@@ -206,7 +206,7 @@ def test_seed_aggregates_and_one_run_cells(study: Path):
     assert cell["mean"] == pytest.approx(0.5) and cell["n"] == 3 and cell["std"] == pytest.approx(0.0)
     orders = report["streams"]["tables"]["bb-a"]["orders"]
     single = orders["related_first"]["no_cap"]["amaun_v2"]["mean_final_score"]
-    assert single["n"] == 1 and single["std"] is None and "not compared" in single["note"]
+    assert single["n"] == 1 and single["std"] is None and "one run" in single["note"]
     assert orders["random"]["no_cap"]["olora"]["training_seconds"]["mean"] == pytest.approx(5.0)
     assert set(report["streams"]["comparisons"]["bb-a"]) == {"no_cap"}      # random order only
 
@@ -311,3 +311,34 @@ def test_tau_sensitivity_keeps_amaun_v2_backbone_and_reads_selected_utilities(tm
     low, high = out["grid"][0], out["grid"][-1]
     assert low["decisions"] == {"x": "BACKBONE", "y": "FUSE:seed-a"}       # utilities from the selected model
     assert high["decisions"] == {"x": "BACKBONE", "y": "CREATE"}           # step 2 is not the utility's
+
+
+# --- D-034: seeds registered per backbone ------------------------------------------------------
+
+
+def test_registered_seeds_set_the_grid_and_the_comparison_threshold(tmp_path: Path):
+    registration = {"study2__seeds_by_backbone": {"bb-a": list(SEEDS), "bb-b": [1234]},
+                    "study2__federated": {"seeds": [1234]}}
+    for seed in SEEDS:
+        make_run(tmp_path, "bb-a", seed, config_extra=registration)
+    make_run(tmp_path, "bb-b", 1234, v2_drop=lambda task, s: 0.08, config_extra=registration)
+    make_run(tmp_path, "bb-b", 2345, config_extra=registration)          # not registered: excluded
+    report = build_report(tmp_path, run_mode="actual", resamples=RESAMPLES)
+    grid = report["runs"]["grid"]
+    assert grid["bb-b"]["1234"] == "included"
+    assert grid["bb-b"]["2345"] == "not registered (1 run(s) excluded)" and grid["bb-b"]["3456"] == "not registered"
+    assert report["runs"]["registered_seeds"] == {"bb-a": list(SEEDS), "bb-b": [1234]}
+    single = report["phase5"]["comparisons"]["bb-b"]["primary"]["quality"]
+    assert "refused" not in single and single["n_pairs"] == 2 and single["n_seeds"] == 1
+    assert single["mean_difference"] == pytest.approx(-0.1) and "no seed variance" in single["resampling"]
+    three = report["phase5"]["comparisons"]["bb-a"]["primary"]["quality"]
+    assert three["n_seeds"] == 3 and "resampling" not in three
+
+
+def test_a_missing_seed_still_refuses_a_three_seed_backbone(tmp_path: Path):
+    registration = {"study2__seeds_by_backbone": {"bb-a": list(SEEDS)}}
+    for seed in SEEDS[:2]:
+        make_run(tmp_path, "bb-a", seed, config_extra=registration)
+    report = build_report(tmp_path, run_mode="actual", resamples=RESAMPLES)
+    assert report["runs"]["grid"]["bb-a"]["3456"] == "missing"
+    assert "refused" in report["phase5"]["comparisons"]["bb-a"]["primary"]["quality"]

@@ -48,11 +48,18 @@ data:
     nli:      {train_pool: 9000, test: 300, test_split: test}
     boolq:    {train_pool: 9000, test: 300, test_split: validation}
 
-# ---- H100 settings (C6): same effective batch (16) as Study 1, no gradient checkpointing (80 GB) ----
+# ---- H100 settings (C6): same effective batch (16) as Study 1; memory rule in D-034 ----
 training:
   batch_size: 16
   gradient_accumulation_steps: 1
-  gradient_checkpointing: false
+  # D-034: on for every training loop (adapters, fusion + KD, the continual-LoRA baselines).  Same
+  # gradients; batch 16 otherwise needs 73 / 184 / 176 GiB on Qwen / Gemma / Ministral (12 / 40 / 28 with it).
+  gradient_checkpointing: true
+  # D-034: the output layer + task loss in chunks of this many answer positions, each recomputed in
+  # the backward pass (amaun.training.output_loss); prompt positions get no logits.  Same loss up to
+  # floating-point summation order.  Checkpointing leaves the output layer out: longform's 512-token
+  # answers otherwise hold 23.6 GiB of logits and loss on Gemma 4 (51 GiB in all).
+  output_loss_chunk: 1024
 
 generation:
   batch_size: 8                # replaced by the vLLM path once it is validated (C6, D-031)
@@ -163,7 +170,7 @@ full_study:
                   irony: 300, hate: 300, topic: 300, dbpedia: 300, nli: 300, boolq: 300, ner: 300, fewnerd: 300,
                   sum: 150, xsum: 150, billsum: 150, longform: 150, instr: 150, dialog: 150, gsm8k: 150}
   probe_examples: 64               # C4: was 16 (saturated on sentiment-B)
-  reuse_gate_draws: 20             # C4: K independent SUPPORT draws per held-out task
+  reuse_gate_draws: 10             # C4: K independent SUPPORT draws per held-out task (20 -> 10, D-034)
   fuse_top_k: null                 # FR-SD.3: FUSE into every candidate
   policies: [amaun_v2, amaun, amaun_train_first, amaun_v0, probe_rule, fixed_rule, always_separate,
              always_merge, reuse_only, fuse_only]
@@ -182,6 +189,12 @@ utility:
     tie_break: similarity          # C4
 
 study2:
+  # D-034: the registered runs.  Three seeds where they are cheap (Qwen2.5-1.5B), one seed on the two
+  # large backbones; a run whose (backbone, seed) is not listed refuses to start.
+  seeds_by_backbone:
+    qwen2.5-1.5b-instruct: [1234, 2345, 3456]
+    gemma-4-e4b-it: [1234]
+    ministral-3-8b-instruct: [1234]
   fused_host_pairs: 30             # FR-SD.2
   # D-031 fallback, applied only if the day-one projection exceeds the available GPU time (set
   # enabled: true then, before any run starts): top-4 FUSE candidates + every policy's choice.
@@ -193,14 +206,19 @@ study2:
             yelp, rotten, adv_qa, billsum, fewnerd, irony, hate, squad_v2, dbpedia, gsm8k, nli, boolq]
     orders:
       - {name: random, kind: random}                                   # one per seed
-      - {name: related_first, kind: related_first, seeds: [1234]}
-      - {name: unrelated_first, kind: unrelated_first, seeds: [1234]}
-    policies: [amaun_v2, amaun, always_separate, probe_rule, fixed_rule, compress_val]
+      # D-034: the adversarial orders on Qwen2.5-1.5B only, without the continual-LoRA baselines.
+      - {name: related_first, kind: related_first, seeds: [1234], backbones: [qwen2.5-1.5b-instruct],
+         baselines: false}
+      - {name: unrelated_first, kind: unrelated_first, seeds: [1234], backbones: [qwen2.5-1.5b-instruct],
+         baselines: false}
+    # D-034: probe_rule and fixed_rule stay in Phase 5 (they cost nothing there), not in the streams.
+    policies: [amaun_v2, amaun, always_separate, compress_val]
     caps: [null, 8]
     baselines: [olora, inflora, sapt]
   # C8 (R1-5): multi-client simulation, Qwen2.5-1.5B only (D-031), run by
   # scripts/run_federated_study2.py after (or with) Phases 0-4 of the same backbone and seed.
   federated:
+    seeds: [1234]                       # D-034: one seed (Qwen2.5-1.5B); every setting below
     clients: [4, 8]
     alphas: [0.1, 1.0]                  # Dirichlet concentration of each task's TRAIN rows
     arms: [gated, fedavg_lora, none]
@@ -227,6 +245,7 @@ run_mode_overrides:
       batch_size: 2
       gradient_accumulation_steps: 1
       gradient_checkpointing: true
+      output_loss_chunk: 4         # several chunks per dummy batch
     generation:
       batch_size: 4
     decision_study:

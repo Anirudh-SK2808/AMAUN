@@ -179,7 +179,7 @@ def test_preflight_oom_is_reported_and_aborts_without_changing_settings(tmp_path
         def oom(*args, **kwargs):
             raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB (simulated)")
 
-        monkeypatch.setattr(module, "masked_cross_entropy", oom)
+        monkeypatch.setattr(module, "lm_loss", oom)              # the train_step check's loss
         summary = study.run()
     finally:
         BackboneCache.release()

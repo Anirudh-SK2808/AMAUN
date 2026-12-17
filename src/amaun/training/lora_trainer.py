@@ -38,6 +38,7 @@ from amaun.adapters.lora import (
 from amaun.config import ResolvedConfig
 from amaun.data.loaders import BatchPlan, GuardedLoader
 from amaun.data.preprocess import masked_cross_entropy
+from amaun.training.output_loss import lm_loss
 from amaun.data.registry import TaskSpec
 from amaun.data.splits import SplitAccessGuard, SplitName
 from amaun.errors import ConfigError
@@ -72,6 +73,9 @@ class TrainingConfig:
     log_every_steps: int
     # Size of the periodic VALIDATION-loss check.  None keeps the original cap of 8 batches.
     intermediate_eval_examples: int | None = None
+    # Answer positions per chunk of the output layer + loss (D-034, amaun.training.output_loss).
+    # None: the model's full logits and masked_cross_entropy, the registered path.
+    output_loss_chunk: int | None = None
 
     @classmethod
     def from_config(cls, section: dict[str, Any]) -> "TrainingConfig":
@@ -103,6 +107,7 @@ class TrainingConfig:
                 int(section["intermediate_eval_examples"])
                 if section.get("intermediate_eval_examples") else None
             ),
+            output_loss_chunk=int(section["output_loss_chunk"]) if section.get("output_loss_chunk") else None,
         )
 
 
@@ -270,6 +275,7 @@ def train_adapter(
                 "max_grad_norm": train_cfg.max_grad_norm,
                 "gradient_checkpointing": train_cfg.gradient_checkpointing,
                 "intermediate_eval_examples": train_cfg.intermediate_eval_examples,
+                "output_loss_chunk": train_cfg.output_loss_chunk,
             },
             "run_mode": resolved.run_mode.value,
             "backbone": resolved.backbone.model_id,
@@ -292,10 +298,8 @@ def train_adapter(
             if step >= total_steps:
                 break
             batch = batch.to(device)
-            logits = peft_model(input_ids=batch.input_ids, attention_mask=batch.attention_mask).logits
-            loss = masked_cross_entropy(logits, batch.labels)
+            loss = lm_loss(backbone.model, batch, chunk=train_cfg.output_loss_chunk, call=peft_model)
             (loss / train_cfg.gradient_accumulation_steps).backward()
-            del logits   # the graph is freed by backward(); drop the activation handle too
 
             record.tokens_seen += int(batch.attention_mask.sum())
             record.examples_seen += len(batch)

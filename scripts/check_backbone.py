@@ -14,8 +14,11 @@ and reports what the study depends on:
 - one forward/backward on a templated example: finite loss, LoRA gradients non-zero, the
   backbone frozen and its fingerprint unchanged;
 - a short greedy generation with the stop set: whether the model stops on its own, and on which id;
+- with ``training.output_loss_chunk`` (D-034): the chunked output layer + loss gives the full-logit
+  loss and LoRA gradient on this checkpoint (exit 1 if not);
 - peak memory: CUDA max allocated (``--batch-size``/``--seq-len`` add a training-shaped
-  forward/backward, e.g. 16 x 1024 on the H100), else the process's peak RSS.
+  forward/backward with the registered checkpointing and output-loss chunk, e.g. 16 x 1024 on the
+  H100), else the process's peak RSS.
 
     .venv/bin/python scripts/check_backbone.py --config configs/experiments/study2.yaml \\
         --run-mode actual --backbone gemma-4-e4b-it --device cpu --out results/backbone_checks/gemma.json
@@ -32,6 +35,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -42,6 +46,8 @@ from amaun.data.preprocess import IGNORE_INDEX, build_chat_prompt, encode_prompt
 from amaun.experiment import add_common_arguments, resolve_from_args
 from amaun.models.backbone import assert_backbone_frozen, assert_fingerprint_unchanged, load_backbone
 from amaun.models.generation import GenerationConfig, eos_kwarg, stop_token_ids
+from amaun.training.checkpointing import checkpointing
+from amaun.training.output_loss import lm_loss
 
 CLASSIFY = ("Classify the sentiment of the review as positive or negative.\n\n"
             "Review: The film was a delight from start to finish.\nAnswer:")
@@ -53,6 +59,37 @@ def _peak(device: str) -> dict[str, float]:
     out = {"peak_rss_gib": rss / (2**30 if sys.platform == "darwin" else 2**20)}
     if device == "cuda":
         out["cuda_max_allocated_gib"] = torch.cuda.max_memory_allocated() / 2**30
+    return out
+
+
+def _output_loss_check(backbone, peft_model, vocab: int, chunk: int, *, rows: int = 2, seq_len: int = 256,
+                       answer: int = 128) -> dict:
+    """D-034: on this checkpoint the chunked output layer + loss gives the full-logit loss and the
+    same LoRA gradient (eval mode: no dropout, so both paths see the same network).  ``lm_loss``
+    refuses a model whose logit post-processing it does not reproduce."""
+    generator = torch.Generator().manual_seed(1)
+    ids = torch.randint(100, vocab - 100, (rows, seq_len), generator=generator).to(backbone.device)
+    labels = ids.clone()
+    labels[:, : seq_len - answer] = IGNORE_INDEX
+    batch = SimpleNamespace(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels)
+    params = [p for p in peft_model.parameters() if p.requires_grad]
+    losses, grads = {}, {}
+    peft_model.eval()
+    for name, size in (("full", None), ("chunked", chunk), ("chunked_7", 7)):
+        peft_model.zero_grad(set_to_none=True)
+        loss = lm_loss(backbone.model, batch, chunk=size, call=peft_model)
+        loss.backward()
+        losses[name] = float(loss.detach())
+        grads[name] = torch.cat([p.grad.float().flatten() for p in params if p.grad is not None])
+    peft_model.zero_grad(set_to_none=True)
+    out = {"rows": rows, "seq_len": seq_len, "answer": answer, "chunk": chunk, "loss": losses}
+    for name in ("chunked", "chunked_7"):
+        full, other = grads["full"], grads[name]
+        out[f"{name}_loss_abs_diff"] = abs(losses[name] - losses["full"])
+        out[f"{name}_grad_cosine"] = float(torch.nn.functional.cosine_similarity(full, other, dim=0))
+        out[f"{name}_grad_rel_diff"] = float((full - other).norm() / full.norm().clamp_min(1e-30))
+    out["matches"] = all(out[f"{n}_loss_abs_diff"] <= 1e-2 and out[f"{n}_grad_cosine"] >= 0.999
+                         for n in ("chunked", "chunked_7"))
     return out
 
 
@@ -153,8 +190,16 @@ def main() -> int:
                                      "hit_token_cap": len(new) >= args.max_new_tokens and new[-1] not in stops,
                                      "seconds": round(time.perf_counter() - start, 1)})
 
-    # Training-shaped peak memory (the H100 day: batch 16 x max_seq_len, no checkpointing).
+    # D-034: the chunked output layer + loss matches the full-logit loss on this checkpoint.
+    chunk = cfg.get("training.output_loss_chunk")
+    if chunk:
+        report["output_loss"] = _output_loss_check(backbone, peft_model, int(report["decoder"]["vocab_size"] or 32000),
+                                                   int(chunk))
+
+    # Training-shaped peak memory (the H100 day: batch 16 x max_seq_len, with the registered
+    # training.gradient_checkpointing and training.output_loss_chunk, D-034).
     if args.batch_size:
+        checkpointed = bool(cfg.get("training.gradient_checkpointing", False))
         peft_model.train()
         if device == "cuda":
             torch.cuda.reset_peak_memory_stats()
@@ -164,8 +209,11 @@ def main() -> int:
         masked = ids.clone()
         masked[:, : args.seq_len // 2] = IGNORE_INDEX
         start = time.perf_counter()
-        masked_cross_entropy(peft_model(input_ids=ids, attention_mask=torch.ones_like(ids)).logits, masked).backward()
+        with checkpointing(backbone.model, checkpointed):
+            lm_loss(backbone.model, SimpleNamespace(input_ids=ids, attention_mask=torch.ones_like(ids), labels=masked),
+                    chunk=chunk, call=peft_model).backward()
         report["training_shape"] = {"batch_size": args.batch_size, "seq_len": args.seq_len,
+                                    "gradient_checkpointing": checkpointed, "output_loss_chunk": chunk,
                                     "seconds": round(time.perf_counter() - start, 1), **_peak(device)}
         peft_model.zero_grad(set_to_none=True)
     report["peak_memory"] = _peak(device)
@@ -175,6 +223,9 @@ def main() -> int:
     out.write_text(json.dumps(report, indent=2, default=str))
     print(json.dumps({k: v for k, v in report.items() if k != "chat_template"}, indent=2, default=str))
     print("\nrendered prompt:\n" + rendered)
+    if report.get("output_loss", {}).get("matches") is False:
+        print("\nFAIL: the chunked output loss does not match the full-logit loss (D-034)")
+        return 1
     return 0
 
 

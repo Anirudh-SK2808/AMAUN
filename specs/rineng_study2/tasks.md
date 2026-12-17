@@ -95,14 +95,56 @@
   restart-safe (done skipped, unfinished resumed, a live lock never doubled). *Test:*
   `tests/test_launch_study2.py` (4 tests; local, 2026-12-17).
 
+## Reduced design (D-034)
+
+- [x] D-034 registered (2026-12-17, decided by the authors): Qwen2.5-1.5B 3 seeds, Gemma 4 E4B and
+  Ministral 3 8B seed 1234; adversarial orders on Qwen only, without baselines; stream policies
+  `amaun_v2`, `amaun`, `always_separate`, `compress_val`; K = 10; federated seed 1234, 12 settings.
+  About 216 dedicated-H100 hours projected (was 736).
+- [x] Config and code: `study2.seeds_by_backbone`, `study2.federated.seeds`, per-order `backbones` /
+  `baselines`; the launcher plans 5 studies and 1 federated phase; the report's grid and seed
+  threshold follow the registration. *Test:* `tests/test_study2_registration.py` (7 tests),
+  `tests/test_study2_report.py::test_registered_seeds_*`, `::test_a_missing_seed_*`,
+  `tests/test_launch_study2.py::test_plan_keeps_registered_seeds_only` (local, 2026-12-17).
+- [x] Memory rule (authors, 2026-12-17; D-034): gradient checkpointing on every training loop.
+  Measured on the test VM: batch 16 needs 73 / 184 / 176 GiB without it, 12 / 40 / 28 with it. The
+  baselines and fusion + KD honour the flag (`amaun.training.checkpointing`; Study 1 unchanged).
+  *Test:* `tests/test_gradient_checkpointing.py` (11 tests: same gradients with it on and off).
+  Day one: `scripts/check_backbone.py --batch-size 16 --seq-len 1024` with checkpointing on.
+- [x] Memory rule, second part (authors, 2026-12-18; D-034): the output layer + task loss in chunks
+  of 1 024 answer positions (`training.output_loss_chunk`, `amaun.training.output_loss`) in every
+  Study 2 training loop (adapters, fusion's task loss, O-LoRA, InfLoRA, SAPT, the preflight's
+  training check); Study 1 unchanged. Test VM H100 at batch 16 (peak reserved, full logits →
+  chunked): Qwen 21.0 → 8.2, Gemma 56.5 → 25.4, Ministral 36.0 → 28.8 GiB at the worst shape;
+  losses agree to 6 digits; gradients within the full-logit path's own run-to-run noise (D-034).
+  `check_backbone.py`'s new match check passes on all three checkpoints. *Test:*
+  `tests/test_output_loss.py` (26 tests).
+- [x] Full suite on the VM after these changes: 555 passed (CPU, 2026-12-17); one dummy Study 2 seed
+  plus its federated phase locally, exit 0, no failures.
+
 ## Before any Study 2 TEST read
 
-- [x] Full suite green on the final code: 545 passed (test VM, CPU, 2026-12-17, after the D-033 report
-  and the launcher; also green on macOS CPU). Rerun after any further change.
+- [x] Full suite green on the final code: 592 passed (macOS CPU, 2026-12-18, after D-034's chunked
+  output loss; 592 on the test VM, CPU, the same day). One dummy Study 2 seed plus its federated phase
+  locally with it on, exit 0, no failures. Rerun after any further change.
+- [x] Real-model peak memory with checkpointing on (test VM GPU, 2026-12-18, one forward + backward
+  at batch 16, plain LoRA). `check_backbone.py --batch-size 16 --seq-len 1024` (512 answer tokens,
+  an upper bound no task reaches): 20.7 / 55.7 / 35.5 GiB (Qwen / Gemma / Ministral), exit 0. The
+  real worst-case rows (peak reserved): 768 + 128 (billsum, sum, domain) 13.3 / 42.5 / 28.8;
+  512 + 256 (instr) 13.8 / 42.0 / 29.3; 256 + 512 (longform) 19.6 / 52.0 / 34.3. Fusion + KD keeps
+  one graph alive at a time (task batch, then a 2-row retention batch), so it peaks near these.
+- [x] Gemma's GPU share (D-034, resolved 2026-12-18): with checkpointing alone, longform's 52.0 GiB
+  + the vLLM server at 0.35 of an 80 GB H100 (27.9 GiB) + the CUDA context was about 1 GiB over the
+  card. Fixed by the memory rule's second part: Gemma's worst shape now peaks at 25.4 GiB, so about
+  53 GiB with the vLLM server; the share stays 0.35.
 - [x] Real backbones fetched and pinned (T-11 of `specs/rineng_study2_backbones/tasks.md`; test VM,
   2026-12-17): Gemma 4 E4B and Ministral 3 8B pinned and checked on CPU (D-032 "Real backbones");
   Ministral's fixed system prompt, Gemma's `<turn|>` target ending and Ministral's tokenizer fix
-  adopted. Open: GPU peak memory on the H100 (`scripts/check_backbone.py --batch-size 16 --seq-len 1024`).
+  adopted. GPU peak memory measured on the test VM's H100 (2026-12-18, above).
+  Gemma's numerics (2026-12-18): a row's logits never depend on the other rows' content (exactly
+  0.0), but the batch size changes the fp32 LoRA matmuls' kernels and Gemma amplifies that rounding
+  (row alone vs in a batch of 4, real text: max logit difference 7.0, greedy argmax 99.9 % the same;
+  Qwen 0.44). Expect Gemma's HF noise floor in `validate_vllm_scoring.py` to be wider than Qwen's.
 - [x] Stream scoring batch chosen (2026-12-17): HF batch 32 for every Phase 6 TEST score, SAPT's
   included (`evaluation.stream_test_batch_size`; D-032, measured on Qwen2.5-1.5B).
 - [ ] Day-one time projection per backbone; fallback decision (D-031). Rough estimates before it

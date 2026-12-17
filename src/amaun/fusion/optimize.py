@@ -24,7 +24,8 @@ import torch
 
 from amaun.adapters.delta import AdapterDelta
 from amaun.adapters.lora import load_delta_into
-from amaun.data.preprocess import TokenizedBatch, masked_cross_entropy
+from amaun.data.preprocess import TokenizedBatch
+from amaun.training.output_loss import lm_loss
 from amaun.errors import FusionError
 from amaun.fusion.layerwise import (
     FusionConfig,
@@ -37,6 +38,7 @@ from amaun.fusion.layerwise import (
 )
 from amaun.fusion.refactorize import RefactorizationReport
 from amaun.models.backbone import assert_backbone_frozen
+from amaun.training.checkpointing import checkpointing
 from amaun.training.kd import KDConfig, TeacherCache, capture_teacher, kd_loss, verify_teacher
 from amaun.utils.logging import get_logger
 
@@ -101,6 +103,7 @@ def backward_fusion_losses(
     teacher_logits: torch.Tensor | None,
     *,
     kd_cfg: KDConfig,
+    output_loss_chunk: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Accumulate the gradient of ``L_new + lambda * L_KD`` with one backward pass per term.
 
@@ -108,11 +111,11 @@ def backward_fusion_losses(
     ``.grad`` give the joint gradient (up to floating-point summation order) -- but the task
     graph is freed before the retention forward runs, so only one graph is alive at a time.
     Returns both losses, detached.  ``L_KD`` is zero when there is no retention batch.
+    ``output_loss_chunk`` computes ``L_new``'s output layer + loss in chunks of answer positions
+    (the same mean; Study 2, D-034); ``L_KD`` runs on two-row retention batches and is unchanged.
     """
-    logits = model(input_ids=batch.input_ids, attention_mask=batch.attention_mask).logits
-    loss_new = masked_cross_entropy(logits, batch.labels)
+    loss_new = lm_loss(model, batch, chunk=output_loss_chunk)
     loss_new.backward()
-    del logits
     loss_kd = torch.zeros((), device=loss_new.device)
     if retention is not None and teacher_logits is not None:
         student_logits = model(
@@ -136,11 +139,15 @@ def run_fusion_kd(
     fused_adapter_id: str,
     default_rank: int | None = None,
     budget: Any | None = None,
+    gradient_checkpointing: bool = False,
+    output_loss_chunk: int | None = None,
 ) -> tuple[AdapterDelta, FusionRecord]:
     """Run Algorithm 2 and return the optimised fused adapter.
 
     ``components[0]`` must be ``A_old`` (the selected repository adapter, which is also the
-    KD teacher) and ``components[-1]`` is ``A_temp``.
+    KD teacher) and ``components[-1]`` is ``A_temp``.  ``gradient_checkpointing`` recomputes each
+    layer's activations in the backward pass (same gradients, less memory; Study 2, D-034), and
+    ``output_loss_chunk`` chunks the task loss's output layer + loss (see ``backward_fusion_losses``).
     """
     if len(components) < 2:
         raise FusionError("fusion requires at least A_old and A_temp")
@@ -202,35 +209,37 @@ def run_fusion_kd(
 
         # ---- Steps 6-11: joint optimisation ---------------------------------------------
         base_model.train()
-        for step in range(1, fusion_cfg.steps + 1):
-            batch = task_batches[(step - 1) % len(task_batches)].to(device)
-            optimizer.zero_grad(set_to_none=True)
+        with checkpointing(base_model, gradient_checkpointing):     # Study 2 (D-034)
+            for step in range(1, fusion_cfg.steps + 1):
+                batch = task_batches[(step - 1) % len(task_batches)].to(device)
+                optimizer.zero_grad(set_to_none=True)
 
-            retention = teacher_logits = None
-            if teacher is not None and kd_cfg.lam != 0.0:
-                index = (step - 1) % len(teacher.batches)
-                retention = teacher.batches[index].to(device)
-                teacher_logits = teacher.logits[index]
-            loss_new, loss_kd = backward_fusion_losses(
-                base_model, batch, retention, teacher_logits, kd_cfg=kd_cfg,
-            )
+                retention = teacher_logits = None
+                if teacher is not None and kd_cfg.lam != 0.0:
+                    index = (step - 1) % len(teacher.batches)
+                    retention = teacher.batches[index].to(device)
+                    teacher_logits = teacher.logits[index]
+                loss_new, loss_kd = backward_fusion_losses(
+                    base_model, batch, retention, teacher_logits, kd_cfg=kd_cfg,
+                    output_loss_chunk=output_loss_chunk,
+                )
 
-            total = loss_new + kd_cfg.lam * loss_kd
-            optimizer.step()
+                total = loss_new + kd_cfg.lam * loss_kd
+                optimizer.step()
 
-            if budget is not None:
-                budget.add_steps()
-                budget.add_batch(tokens=int(batch.attention_mask.sum()), examples=len(batch))
+                if budget is not None:
+                    budget.add_steps()
+                    budget.add_batch(tokens=int(batch.attention_mask.sum()), examples=len(batch))
 
-            record.loss_trajectory.append(
-                {
-                    "step": step,
-                    "L_new": float(loss_new.detach()),
-                    "L_KD": float(loss_kd.detach()),
-                    "L_total": float(total.detach()),
-                }
-            )
-            record.alpha_trajectory.append({"step": step, "alpha": state.alpha_by_layer()})
+                record.loss_trajectory.append(
+                    {
+                        "step": step,
+                        "L_new": float(loss_new.detach()),
+                        "L_KD": float(loss_kd.detach()),
+                        "L_total": float(total.detach()),
+                    }
+                )
+                record.alpha_trajectory.append({"step": step, "alpha": state.alpha_by_layer()})
 
         record.steps = fusion_cfg.steps
         record.final_alpha_by_layer = state.alpha_by_layer()

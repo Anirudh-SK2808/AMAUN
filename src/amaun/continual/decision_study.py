@@ -51,7 +51,8 @@ from amaun.baselines.strategies import (
 from amaun.config import ResolvedConfig, RunMode
 from amaun.continual.runner import ContinualRunner
 from amaun.data.loaders import BatchPlan, GuardedLoader
-from amaun.data.preprocess import IGNORE_INDEX, collate, masked_cross_entropy, tokenize_example
+from amaun.data.preprocess import IGNORE_INDEX, collate, tokenize_example
+from amaun.training.output_loss import lm_loss
 from amaun.data.registry import TaskSpec
 from amaun.data.splits import Example, SplitName, TaskSplits, evaluator_guard, trainer_guard, utility_guard
 from amaun.errors import PreconditionError
@@ -401,6 +402,8 @@ class DecisionStudy:
             backbone=self.backbone, peft_model=self.peft_model, components=[old.delta, new_delta],
             task_batches=task_batches, retention_batches=retention, fusion_cfg=fusion_cfg,
             kd_cfg=self.runner.kd_cfg, fused_adapter_id=fused_id, default_rank=self.runner.lora_spec.r,
+            gradient_checkpointing=self._fusion_checkpointing(),
+            output_loss_chunk=self._output_loss_chunk(),
         )
         del task_batches, retention
         cleanup(self.backbone.device)
@@ -439,6 +442,17 @@ class DecisionStudy:
         return batches
 
     # -- phase 0 -----------------------------------------------------------------
+    def _fusion_checkpointing(self) -> bool:
+        """Whether fusion + KD recomputes activations in the backward pass.  Off here and in
+        FullStudy (Study 1's paths are unchanged); Study 2 follows ``training.gradient_checkpointing``
+        (D-034)."""
+        return False
+
+    def _output_loss_chunk(self) -> int | None:
+        """Answer positions per chunk of fusion's output layer + loss.  None here and in FullStudy
+        (Study 1's paths are unchanged); Study 2 follows ``training.output_loss_chunk`` (D-034)."""
+        return None
+
     def preflight(self) -> dict[str, Any]:
         """Worst-case memory at the configured batch size; report, never adjust.
 
@@ -493,9 +507,8 @@ class DecisionStudy:
                             self.peft_model.enable_input_require_grads()
                         assert_backbone_frozen(self.peft_model)
                     try:
-                        logits = self.peft_model(input_ids=batch.input_ids,
-                                                 attention_mask=batch.attention_mask).logits
-                        masked_cross_entropy(logits, batch.labels).backward()
+                        lm_loss(self.backbone.model, batch, chunk=self.runner.train_cfg.output_loss_chunk,
+                                call=self.peft_model).backward()   # as train_adapter computes it
                     finally:
                         if checkpointing and hasattr(self.backbone.model, "gradient_checkpointing_disable"):
                             self.backbone.model.gradient_checkpointing_disable()
@@ -510,6 +523,8 @@ class DecisionStudy:
                         retention_batches=[batch_of(longest[:2])], fusion_cfg=fusion_cfg,
                         kd_cfg=self.runner.kd_cfg, fused_adapter_id=f"preflight-{task_id}",
                         default_rank=self.runner.lora_spec.r,
+                        gradient_checkpointing=self._fusion_checkpointing(),
+                        output_loss_chunk=self._output_loss_chunk(),
                     )
                     return int(task_batch.input_ids.shape[1])
                 zero_delta_(self.peft_model)

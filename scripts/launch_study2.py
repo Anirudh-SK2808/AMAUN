@@ -1,12 +1,14 @@
 #!/usr/bin/env python
-"""Run Study 2's nine runs and the federated phase as a queue over the GPUs given.
+"""Run Study 2's registered runs and the federated phase as a queue over the GPUs given (D-034).
 
     .venv/bin/python scripts/launch_study2.py --gpus 0 1 --dry-run        # print the plan
     nohup .venv/bin/python scripts/launch_study2.py --gpus 0 1 > launch.log 2>&1 &
 
-- Longest first (D-031 workload): Ministral 3 8B, then Gemma 4 E4B, then Qwen2.5-1.5B; within a
-  backbone seed 1234 first (it also runs the two adversarial orders).  Each free GPU slot takes the
-  next job, so the long runs start at once and the short ones fill in.
+- The registered runs only (D-034): each backbone's seeds from ``study2.seeds_by_backbone`` and
+  the federated phase's from ``study2.federated.seeds`` (``--backbones`` / ``--seeds`` narrow them).
+- Longest first: Ministral 3 8B, then Gemma 4 E4B, then Qwen2.5-1.5B; within a backbone seed 1234
+  first (it also runs the adversarial orders).  Each free GPU slot takes the next job, so the long
+  runs start at once and the short ones fill in.
 - Qwen2.5-1.5B's federated phase (D-031) runs right after that seed's study, in the same slot (it
   reuses Phases 0-4 from the run's checkpoint).
 - Restart-safe: a finished job is skipped, an unfinished one is resumed (``--resume`` when its
@@ -90,14 +92,19 @@ def lock_path(job: Job) -> Path:
 
 
 def plan(results_root: Path, run_mode: str, experiment_id: str, backbones=BACKBONES, seeds=SEEDS,
-         federated=FEDERATED_BACKBONES) -> list[list[Job]]:
-    """Queue items in order; an item is one slot's chain (a study, then its federated phase)."""
+         federated=FEDERATED_BACKBONES, *, seeds_by_backbone: dict[str, list[int]] | None = None,
+         federated_seeds: list[int] | None = None) -> list[list[Job]]:
+    """Queue items in order; an item is one slot's chain (a study, then its federated phase).
+    ``seeds_by_backbone`` (D-034) limits each backbone to its registered seeds; ``seeds`` narrows."""
     items = []
     for backbone in backbones:
+        registered = (seeds_by_backbone or {}).get(backbone)
         for seed in seeds:
+            if registered is not None and seed not in registered:
+                continue
             path = run_dir(results_root, run_mode, experiment_id, backbone, seed)
             chain = [Job(backbone, seed, "study", path)]
-            if backbone in federated:
+            if backbone in federated and (federated_seeds is None or seed in federated_seeds):
                 chain.append(Job(backbone, seed, "federated", path))
             items.append(chain)
     return items
@@ -160,9 +167,13 @@ def main() -> int:
         args.results_root = ROOT / args.results_root
 
     from amaun.config import load_config, resolve
-    experiment_id = resolve(load_config(ROOT / args.config, config_root=ROOT / "configs"),
-                            run_mode=args.run_mode, device="cpu").experiment_id
-    items = plan(args.results_root, args.run_mode, experiment_id, backbones=args.backbones, seeds=args.seeds)
+    from amaun.continual.study2 import Study2Config
+    resolved = resolve(load_config(ROOT / args.config, config_root=ROOT / "configs"), run_mode=args.run_mode,
+                       device="cpu")
+    registered = Study2Config.from_config(resolved.section("study2"))
+    items = plan(args.results_root, args.run_mode, resolved.experiment_id, backbones=args.backbones,
+                 seeds=args.seeds, seeds_by_backbone=registered.seeds_by_backbone,
+                 federated_seeds=registered.federated_seeds)
     for chain in items:
         print("  " + "  ->  ".join(f"{job.name} [{status(job)}]" for job in chain))
     if args.dry_run:

@@ -65,4 +65,19 @@ def test_dry_run_prints_the_plan(tmp_path: Path):
                            "--results-root", str(tmp_path), "--dry-run"], capture_output=True, text=True, cwd=ROOT)
     assert done.returncode == 0, done.stderr
     lines = done.stdout.strip().splitlines()
-    assert len(lines) == 9 and "[new]" in lines[0] and "federated" in lines[-1]
+    # D-034: Ministral and Gemma on seed 1234; Qwen on three seeds, its federated phase on seed 1234 only
+    assert [line.split()[0] for line in lines] == [
+        "ministral-3-8b-instruct-s1234-study", "gemma-4-e4b-it-s1234-study", "qwen2.5-1.5b-instruct-s1234-study",
+        "qwen2.5-1.5b-instruct-s2345-study", "qwen2.5-1.5b-instruct-s3456-study"]
+    assert "qwen2.5-1.5b-instruct-s1234-federated" in lines[2] and all("federated" not in l for l in lines[3:])
+
+
+def test_plan_keeps_registered_seeds_only(tmp_path: Path):
+    items = launch.plan(tmp_path, "actual", "study2",
+                        seeds_by_backbone={"gemma-4-e4b-it": [1234], "qwen2.5-1.5b-instruct": [1234, 2345]},
+                        federated_seeds=[2345])
+    names = [[job.name for job in chain] for chain in items]
+    assert ["gemma-4-e4b-it-s1234-study"] in names and ["gemma-4-e4b-it-s2345-study"] not in names
+    assert sum(1 for chain in names if chain[0].startswith("ministral")) == 3        # not in the map: not limited
+    assert ["qwen2.5-1.5b-instruct-s1234-study"] in names
+    assert ["qwen2.5-1.5b-instruct-s2345-study", "qwen2.5-1.5b-instruct-s2345-federated"] in names

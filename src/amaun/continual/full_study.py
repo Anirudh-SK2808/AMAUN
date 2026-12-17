@@ -488,6 +488,8 @@ class FullStudy(DecisionStudy):
             backbone=self.backbone, peft_model=self.peft_model, components=[old.delta, new_delta],
             task_batches=task_batches, retention_batches=retention, fusion_cfg=variant.fusion,
             kd_cfg=variant.kd, fused_adapter_id=fused_id, default_rank=self.runner.lora_spec.r,
+            gradient_checkpointing=self._fusion_checkpointing(),
+            output_loss_chunk=self._output_loss_chunk(),
         )
         peak = memory_snapshot(self.backbone.device, label=f"fuse:{fused_id}").get("gpu_peak_allocated_bytes")
         del task_batches, retention
