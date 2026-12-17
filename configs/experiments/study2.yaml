@@ -82,7 +82,10 @@ evaluation:
 
 decision_study:
   required_backbone: null      # one config, three backbones (--backbone)
-  time_budget_hours: 96
+  # Per-run safety cap, not a design choice (authors, 2026-12-17): above the longest projected run
+  # (Ministral seed 1234, three stream orders, ~215 H100-hours).  Preflight refuses a run projected
+  # over it, and a phase that would start after it is skipped and recorded, so it must not bind.
+  time_budget_hours: 240
   initial_adapters:
     - {adapter_id: seed-sum,         task: sum,         role: "summarization (news)"}
     - {adapter_id: seed-xsum,        task: xsum,        role: "summarization (extreme)"}

@@ -443,6 +443,9 @@ decision, hence `OPEN`.
 Implemented as `experiment.seeds: [int]` (list, no default) and
 `src/amaun/evaluation/stats.py`.
 
+For Study 2 the recommendation is adopted, with the primary comparison and the run-inclusion rules,
+by D-033 (proposed 2026-12-17).
+
 ---
 
 ## D-013 — Storage form of a fused adapter
@@ -1061,6 +1064,53 @@ gradient; the backbone stays frozen and its fingerprint unchanged; both stop on 
 3. Ministral's tokenizer loads with `fix_mistral_regex=True`: transformers warns that the repo's
    pre-tokenizer regex otherwise tokenizes incorrectly.
 
+**Per-run time cap (authors, 2026-12-17).** `decision_study.time_budget_hours` 96 → 240. It is a
+safety cap, not a design choice: preflight refuses a run projected above it, and a phase that would
+start after it is skipped and recorded, which would cut work without a decision. The rough
+projection puts seed 1234 (three stream orders) at about 110 H100-hours for Gemma 4 E4B and 215 for
+Ministral 3 8B, above 96. The registered fallback (D-031) is unchanged: it is tied to the total GPU
+time available, not to this cap.
+
+---
+
+## D-033 — Study 2 reporting protocol: combining the nine runs (resolves D-012 for Study 2)
+
+**Status:** `PROPOSED` 2026-12-17, before any Study 2 run. Authors to review; it becomes `RESOLVED`
+on their review, and must be fixed before Study 2 reads a TEST row.
+
+**Why.** D-012 (seeds and significance) was left open; D-031 fixed 3 seeds × 3 backbones but not how
+the runs are combined or which comparison carries the claim. Fixing both now, before any result,
+keeps the analysis from being chosen after the numbers are seen.
+Code: `src/amaun/analysis/study2_report.py`, `scripts/report_study2.py` (FR-SR.1–9).
+
+**Rules.**
+
+1. **Unit of replication: the run** (backbone, seed). Every number comes from the run's own files;
+   nothing is re-scored.
+2. **Which runs count.** A run enters the tables only if it is `actual`, has no failures and no
+   skipped phase, and its design (config without backbone and seed) matches the other runs'.
+   Excluded and missing runs are listed with the reason; nothing is silently dropped or replaced.
+3. **Per backbone first.** Run-level numbers are mean ± sample SD over the seeds, with n. A cell
+   from one run (the `related_first` and `unrelated_first` orders, seed 1234 only) is one value,
+   labelled, and never compared. The pooled row over the three backbones is secondary.
+4. **Paired comparisons (D-012's recommendation, adopted).** Pairs are (task, seed) within a
+   backbone; paired bootstrap of the mean difference (10 000 resamples, percentile 95 % CI,
+   two-sided p), Cohen's d on the differences; refused below 3 seeds. Phase 5 quality per pair is
+   (TEST score of the executed option − the reference's) / |CREATE's TEST score|, so 0.01 is 1 % of
+   CREATE on every metric (the task-level form of B5).
+5. **Primary comparison, one per backbone:** `amaun_v2` vs `always_separate` (a new adapter for
+   every task), no cap, on the eligible held-out tasks: quality by TOST with δ = 0.02 (equivalent
+   when the 90 % CI lies inside ±0.02) and stored bytes (paired difference). Each backbone is its own
+   claim; no claim is made from the pooled row alone.
+6. **Secondary, labelled and unadjusted:** `amaun_v2` vs each other Phase 5 policy, and at the cap;
+   the secondary margins (0.95 / 2 %, 0.99 / 0.5 %); streams on the random order (`amaun_v2` vs each
+   policy and baseline at the same cap, per (task, seed) final score; final bytes, forgetting);
+   federated (`gated` vs `fedavg_lora` and vs `none`, per (client·task, seed) final score within
+   each (clients, α) setting; communication bytes); the FUSE grid by stratum (share of measured FUSE
+   options acceptable and harmful).
+7. **Fallback disclosure.** A seed that ran under the registered FUSE fallback is flagged, and FUSE
+   shares are computed on measured options only.
+
 ---
 
 ## Summary
@@ -1099,3 +1149,4 @@ gradient; the backbone stays frozen and its fingerprint unchanged; both stop on 
 | D-030 | ablations A1 / A3 / A6 / A7 / A8 / A12 of the finished run, against its measurements | RESOLVED 2026-10-26 | — |
 | D-031 | Study 2 scope for the RINENG revision (3 backbones × 3 seeds, 24 tasks, baselines, federated, speed-up, fallback) | RESOLVED 2026-12-17 (D-032 registered) | — |
 | D-032 | Study 2 design as implemented: task pool, criteria, amaun_v2, cap-aware rule, gate, CV, streams, baselines, federated, scoring path | RESOLVED 2026-12-17 (reviewed by the authors) | — |
+| D-033 | Study 2 reporting protocol: which runs count, seed aggregates, paired (task, seed) bootstrap, primary `amaun_v2` vs `always_separate` with TOST δ = 0.02 | PROPOSED 2026-12-17 | any Study 2 claim |

@@ -28,9 +28,31 @@ from amaun.continual import study_criteria as criteria
 
 POLICY = "amaun"
 
+#: Decisions the learned utility cannot change, per policy: Study 1's ``amaun_order`` decides REUSE
+#: and BACKBONE at step 1; ``amaun_v2_order`` decides REUSE at step 1 and BACKBONE at step 2.
+_FIXED_STEPS = {"amaun_v2": (1, 2)}
+
 
 def _load(path: Path) -> Any:
     return json.loads(path.read_text())
+
+
+def study_defaults(run: Path) -> dict[str, str]:
+    """The policy and the B7 stream a run is analysed for: ``amaun_v2`` and its random-order stream
+    for a Study 2 run (its config has a ``study2`` section), Study 1's ``amaun`` otherwise."""
+    config = _load(run / "config_used.json").get("config") or {}
+    if "study2" in config:
+        return {"policy": "amaun_v2", "stream": "random_amaun_v2_no_cap"}
+    return {"policy": POLICY, "stream": "amaun_no_cap"}
+
+
+def _fixed_steps(policy: str) -> tuple[int, ...]:
+    return _FIXED_STEPS.get(policy, (1,))
+
+
+def _utility_family(policy: str) -> str:
+    """Whose logged utilities a policy decides with (``amaun_v2`` uses the selected model's)."""
+    return "amaun_v0" if policy == "amaun_v0" else "amaun"
 
 
 def evaluation_payloads(run: Path) -> dict[str, dict[str, Any]]:
@@ -307,8 +329,9 @@ def _correct(option: str, payload: Mapping[str, Any], cap: str = "no_cap") -> bo
 
 def tau_sensitivity(run: Path, *, policy: str = POLICY, points: int = 41) -> dict[str, Any]:
     payloads = {t: p for t, p in evaluation_payloads(run).items() if t in eligible_tasks(run)}
-    utilities = {t: (p["utilities"] or {}).get(policy) or {} for t, p in payloads.items()}
-    gate = {t: (p["decisions"][policy]["option"] if p["decisions"][policy].get("step") == 1 else None)
+    utilities = {t: (p["utilities"] or {}).get(_utility_family(policy)) or {} for t, p in payloads.items()}
+    gate = {t: (p["decisions"][policy]["option"] if p["decisions"][policy].get("step") in _fixed_steps(policy)
+                else None)
             for t, p in payloads.items()}
     values = [u for per in utilities.values() for u in per.values()]
     if not values:
@@ -335,7 +358,8 @@ def tau_sensitivity(run: Path, *, policy: str = POLICY, points: int = 41) -> dic
             "note": "a FUSE option outside the run's measured set is counted as unmeasured, not as wrong"}
 
 
-def weight_sensitivity(run: Path, cfg: Any, *, samples: int = 200, seed: int = 0) -> dict[str, Any]:
+def weight_sensitivity(run: Path, cfg: Any, *, samples: int = 200, seed: int = 0,
+                       policy: str = POLICY) -> dict[str, Any]:
     """Replay the selected utility model with Dirichlet-sampled non-negative head weights.  tau_u is
     re-selected for each weight vector on the model's in-sample utilities of the supervision pairs
     (an optimistic choice, stated), then the Phase 5 decisions are re-made and scored."""
@@ -379,8 +403,8 @@ def weight_sensitivity(run: Path, cfg: Any, *, samples: int = 200, seed: int = 0
                                 beneficial_flags=flags).tau_u
         correct, fuses = 0, 0
         for task, payload in payloads.items():
-            decision = payload["decisions"][POLICY]
-            if decision.get("step") == 1:
+            decision = payload["decisions"][policy]
+            if decision.get("step") in _fixed_steps(policy):
                 option = decision["option"]
             elif task in task_psi:
                 ids, psi = task_psi[task]
@@ -395,7 +419,7 @@ def weight_sensitivity(run: Path, cfg: Any, *, samples: int = 200, seed: int = 0
     hist: dict[int, int] = {}
     for o in outcomes:
         hist[o["correct"]] = hist.get(o["correct"], 0) + 1
-    return {"samples": samples, "heads": list(model.heads), "correct_histogram": hist,
+    return {"policy": policy, "samples": samples, "heads": list(model.heads), "correct_histogram": hist,
             "share_with_any_fuse": sum(o["fuse_decisions"] > 0 for o in outcomes) / samples,
             "outcomes": outcomes,
             "note": "tau re-selected in-sample per weight vector (optimistic); gate decisions are unaffected by w"}
@@ -509,18 +533,20 @@ def counterfactual_stream(run: Path, *, name: str = "amaun_no_cap", equivalence:
             "n_tasks": len(final), "note": "later decisions kept as logged; repository effects not replayed"}
 
 
-def run_all(run: Path, cfg: Any) -> dict[str, Any]:
-    out: dict[str, Any] = {"run": str(run)}
+def run_all(run: Path, cfg: Any, *, policy: str | None = None, stream: str | None = None) -> dict[str, Any]:
+    defaults = study_defaults(run)
+    policy, stream = policy or defaults["policy"], stream or defaults["stream"]
+    out: dict[str, Any] = {"run": str(run), "policy": policy, "stream": stream}
     steps = {
         "B1_decision_attribution": lambda: decision_attribution(run),
         "B2_utility_cv": lambda: utility_reanalysis(run, cfg),
         "B3_learning_curve": lambda: learning_curve(run, cfg),
-        "B4_tau_sensitivity": lambda: tau_sensitivity(run),
-        "B4_weight_sensitivity": lambda: weight_sensitivity(run, cfg),
-        "B5_per_task_intervals": lambda: per_task_intervals(run),
-        "B5_normalised_pooled": lambda: normalised_pooled(run),
+        "B4_tau_sensitivity": lambda: tau_sensitivity(run, policy=policy),
+        "B4_weight_sensitivity": lambda: weight_sensitivity(run, cfg, policy=policy),
+        "B5_per_task_intervals": lambda: per_task_intervals(run, policy=policy),
+        "B5_normalised_pooled": lambda: normalised_pooled(run, policy=policy),
         "B6_costs": lambda: cost_table(run),
-        "B7_counterfactual_stream": lambda: counterfactual_stream(run),
+        "B7_counterfactual_stream": lambda: counterfactual_stream(run, name=stream),
         "B8_storage": lambda: storage_table(run),
     }
     for name, step in steps.items():

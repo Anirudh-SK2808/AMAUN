@@ -64,6 +64,22 @@ the Study 1 behaviour, and the D-030 replay identity checks keep passing.
 | FR-SD.4 | Phase 6 runs every configured arrival order (`study2.stream.orders`: random with a seed, `related_first`, `unrelated_first`) × cap × policy, and the baselines of C7 on the same orders. |
 | FR-SD.5 | Every artefact records backbone, seed, order and the code-path switches above. |
 
+## Reporting — combining the runs (D-033)
+
+Reads finished run directories only; never loads a model and never re-scores anything.
+
+| ID | Requirement |
+|---|---|
+| FR-SR.1 | `scripts/analyze_study.py` runs on a Study 2 run: the policy is `amaun_v2` and the B7 stream is `random_amaun_v2_no_cap` when the run's config has a `study2` section (Study 1 unchanged); B4 keeps the decisions the utility cannot change (`amaun`: step 1; `amaun_v2`: steps 1–2) and reads `amaun_v2`'s utilities from the selected model (`amaun`). |
+| FR-SR.2 | `scripts/report_study2.py` finds every run under a results root by its `summary.json` and lists the (backbone, seed) grid against the expected 3 × 3. A run enters the tables only if it is the run mode asked for, has no failures and no skipped phase, and its design (config without backbone and seed) matches the first run's; every excluded run is listed with the reason. Non-`actual` output is labelled as not reportable. |
+| FR-SR.3 | Run-level numbers (Phase 5 policy rows, stream rows, federated rows, costs, utility fit, repeatability) are reported per backbone as mean ± sample SD over seeds with n; a cell from one run (the adversarial orders) is shown as one value, labelled, and never compared. |
+| FR-SR.4 | Paired comparisons use `amaun.evaluation.stats.compare_arms` (D-012): pairs are (task, seed) within a backbone; refused below 3 seeds. Phase 5 quality per pair is (executed option's TEST score − reference's) / \|CREATE's score\| on eligible tasks; bytes per pair are the stored bytes after the executed option. |
+| FR-SR.5 | Primary (one per backbone): `amaun_v2` vs `always_separate`, no cap: quality with TOST at δ = 0.02 (equivalent when the 90 % bootstrap CI lies in (−δ, δ)) and bytes. Secondary, unadjusted and labelled: `amaun_v2` vs every other Phase 5 policy, at each cap; the pooled row over backbones (pairs keyed by backbone and task). |
+| FR-SR.6 | Streams: per backbone × order × cap, every policy and baseline's final bytes, mean final score, mean and max forgetting, training seconds; on the random order, `amaun_v2` vs every other arm at the same cap on per-(task, seed) final scores. |
+| FR-SR.7 | Federated: per (clients, α) × arm, mean final score, max forgetting, upload and download bytes, repository bytes per client; `gated` vs `fedavg_lora` and vs `none` on per-(client·task, seed) final scores. |
+| FR-SR.8 | FUSE grid by stratum (near-domain, look-alike, unrelated): share of measured FUSE options acceptable and share harmful (host forgetting above the criterion), the oracle option's kind, and `amaun_v2`'s choice; seeds under the registered fallback are flagged. |
+| FR-SR.9 | Writes one JSON (every number, with the inputs' run directories and config hashes) and one Markdown file with the main tables. |
+
 ## Acceptance
 
 - Whole suite green, Study 1 config hashes unchanged, D-030 replay checks pass.

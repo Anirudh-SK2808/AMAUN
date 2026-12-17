@@ -71,10 +71,34 @@
 
 - [x] `scripts/analyze_study.py` on Study 1: all ten analyses; `docs/study1_reanalysis.md`.
 
+## Reporting — combining the runs (D-033, FR-SR.1–9)
+
+- [x] D-033 registered as `PROPOSED` (2026-12-17), before any Study 2 run: which runs count,
+  per-backbone seed aggregates, paired (task, seed) bootstrap, primary `amaun_v2` vs
+  `always_separate` with TOST δ = 0.02, everything else secondary. Authors to review.
+- [x] `scripts/analyze_study.py` on a Study 2 run: `amaun_v2` and its random-order stream by default;
+  B4 keeps `amaun_v2`'s steps 1–2 and reads the selected model's utilities. *Test:*
+  `tests/test_study2_report.py::test_study_defaults_*`, `::test_tau_sensitivity_keeps_amaun_v2_*`.
+- [x] `src/amaun/analysis/study2_report.py`, `scripts/report_study2.py`: run discovery and health,
+  seed aggregates, Phase 5 comparisons and TOST, FUSE grid by stratum, attribution, reuse-gate
+  draws, utility, streams, federated, costs, Markdown. *Test:* `tests/test_study2_report.py`
+  (14 tests on hand-built runs with known answers; local and test VM, 2026-12-17).
+- [x] Dummy end to end (local CPU, 2026-12-17, `configs/experiments/study2.yaml`): three dummy-qwen2
+  seeds, each Study 2 then `run_federated_study2.py --resume`, all exit 0; `analyze_study.py` on each
+  (B4 and B5 report "nothing to analyse": dummy scores are 0, so no task is eligible);
+  `report_study2.py` on the three: 3/3 included, every section built, streams (5 arms incl. O-LoRA,
+  InfLoRA, SAPT) and federated (3 arms) compared over 3 seeds; Phase 5 comparisons empty for the same
+  reason. The hand-built tests cover the numbers.
+- [ ] Authors review D-033; mark `RESOLVED`.
+- [x] `scripts/launch_study2.py`: the 9 runs + 3 federated phases as one queue over the GPU slots,
+  longest first (Ministral, Gemma, Qwen; seed 1234 first), Qwen's federated chained to its study;
+  restart-safe (done skipped, unfinished resumed, a live lock never doubled). *Test:*
+  `tests/test_launch_study2.py` (4 tests; local, 2026-12-17).
+
 ## Before any Study 2 TEST read
 
-- [x] Full suite green on the final code: 517 passed (test VM, CPU, 2026-12-17, after the D-032
-  scoring changes). Rerun after any further change.
+- [x] Full suite green on the final code: 545 passed (test VM, CPU, 2026-12-17, after the D-033 report
+  and the launcher; also green on macOS CPU). Rerun after any further change.
 - [x] Real backbones fetched and pinned (T-11 of `specs/rineng_study2_backbones/tasks.md`; test VM,
   2026-12-17): Gemma 4 E4B and Ministral 3 8B pinned and checked on CPU (D-032 "Real backbones");
   Ministral's fixed system prompt, Gemma's `<turn|>` target ending and Ministral's tokenizer fix
@@ -87,5 +111,6 @@
   4 000 GPU-hours (Qwen 420, Gemma 1 130, Ministral 2 220, federated 280), and Gemma and Ministral
   fit only with Study 1's L4 settings and HF scoring; one H100 about 740 GPU-hours with vLLM and stream
   scoring at batch 32 (±40 %; 850 at batch 8), about 15 days on two. Seed 1234 (three stream orders) likely exceeds the 96 h per-run budget on Gemma and
-  Ministral, and the registered fallback covers only seeds 2345 and 3456.
+  Ministral, and the registered fallback covers only seeds 2345 and 3456. Per-run cap raised to
+  240 h (authors, 2026-12-17; D-032 "Per-run time cap"), above Ministral seed 1234's ~215 h.
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).
