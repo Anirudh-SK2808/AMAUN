@@ -886,11 +886,22 @@ class FullStudy(DecisionStudy):
         return self._pair_entries(variant, self.repository.retrieve(new_id), self.repository.retrieve(old_id),
                                   prefix, supervision=supervision)
 
+    def _zero_shot(self, task_id: str, *, split: SplitName, n: int) -> float | None:
+        """The backbone's score on the same ``n`` examples, for a task whose primary metric is on an
+        interval scale (D-027: retention and forgetting are shares of the gain over it); None for
+        every other task, whose rules stay ratios."""
+        if self.tasks[task_id].primary_score not in criteria.INTERVAL_SCALE_METRICS:
+            return None
+        return self._measure(None, task_id, split=split, n=n,
+                             label=f"zero_shot:{split.value}:{task_id}")["primary_score"]
+
     def _pair_entries(self, variant: FusionVariant, new: AdapterEntry, old: AdapterEntry, prefix: str, *,
                       supervision: bool) -> dict[str, Any]:
         """:meth:`_pair` for any two entries.  An already-fused host (Study 2, FR-SD.2) serves several
         tasks: forgetting is the largest relative drop over all of them, each against the host's own
-        score before this merge.  With one served task this is exactly Study 1's measurement."""
+        score before this merge.  With one served task this is exactly Study 1's measurement.  A task on
+        an interval-scale metric (ELI5's rescaled BERTScore) is judged by D-027's gain over zero-shot,
+        as in Phase 5's equivalence bar and the streams (code review #7)."""
         new_id, old_id = new.adapter_id, old.adapter_id
         t_new, t_old = new.metadata.tasks_served[0], old.metadata.tasks_served[0]
         old_tasks = list(old.metadata.tasks_served)
@@ -918,15 +929,23 @@ class FullStudy(DecisionStudy):
         scale = float(self.cfg.get("utility.supervision.loss_to_score_scale"))
         pre_new, pre_old = self._loss(new.delta, t_new), self._loss(old.delta, t_old)
         post_new, post_old = self._loss(fused, t_new), self._loss(fused, t_old)
-        relative_new = criteria.relative_score(f_new["primary_score"], s_new["primary_score"])
-        old_drop = criteria.relative_drop(s_old["primary_score"], f_old["primary_score"])
+        zs_new = self._zero_shot(t_new, split=SplitName.VALIDATION, n=n_new)
+        zero_shot = {t: z for t, z in ((t_new, zs_new),) if z is not None}
+        relative_new = criteria.task_retention(f_new["primary_score"], s_new["primary_score"], zs_new)
+        zs_old = self._zero_shot(t_old, split=SplitName.VALIDATION, n=n_old)
+        if zs_old is not None:
+            zero_shot[t_old] = zs_old
+        old_drop = criteria.task_drop(s_old["primary_score"], f_old["primary_score"], zs_old)
         drops = {t_old: old_drop}
         for t in old_tasks[1:]:
             n_t = self._examples("label", t)
             pre_t = self._measure(old.delta, t, split=SplitName.VALIDATION, n=n_t, label=f"standalone:val:{old_id}:{t}")
             post_t = self._measure(fused, t, split=SplitName.VALIDATION, n=n_t,
                                    label=f"{prefix}:{new_id}-into-{old_id}:old:{t}")
-            drops[t] = criteria.relative_drop(pre_t["primary_score"], post_t["primary_score"])
+            zs_t = self._zero_shot(t, split=SplitName.VALIDATION, n=n_t)
+            if zs_t is not None:
+                zero_shot[t] = zs_t
+            drops[t] = criteria.task_drop(pre_t["primary_score"], post_t["primary_score"], zs_t)
         if len(drops) > 1:
             out["old_drops"] = drops
             old_drop = max(drops.values())
@@ -939,6 +958,7 @@ class FullStudy(DecisionStudy):
                 "new_standalone": s_new["primary_score"], "new_fused": f_new["primary_score"],
                 "old_standalone": s_old["primary_score"], "old_fused": f_old["primary_score"],
                 "metric": {"new": s_new["primary_score_name"], "old": s_old["primary_score_name"]},
+                **({"zero_shot": zero_shot} if zero_shot else {}),
             },
             "relative_new": relative_new, "old_drop": old_drop,
             "beneficial": criteria.is_beneficial(relative_new, old_drop, equivalence=self.full.equivalence,
@@ -952,7 +972,8 @@ class FullStudy(DecisionStudy):
             reuse = self._measure(old.delta, t_new, split=SplitName.VALIDATION, n=n_new,
                                   label=f"reuse:val:{old_id}:{t_new}")
             out["reuse_on_new_task"] = reuse["primary_score"]
-            out["reuse_gap_measured"] = criteria.relative_score(reuse["primary_score"], s_new["primary_score"]) - 1.0
+            out["reuse_gap_measured"] = criteria.task_retention(reuse["primary_score"], s_new["primary_score"],
+                                                                zs_new) - 1.0
             out["reuse_gap_loss_proxy"] = (_loss_to_score(self._loss(old.delta, t_new), scale=scale)
                                            - _loss_to_score(pre_new, scale=scale))
             out["targets"] = {
@@ -1431,7 +1452,10 @@ class FullStudy(DecisionStudy):
                                     label=f"standalone:test:{entry.adapter_id}")["primary_score"]
                 option["old_task_scores"][t] = post
                 option["old_task_standalone"][t] = pre
-                option["old_drops"][t] = criteria.relative_drop(pre, post)
+                zs = self._zero_shot(t, split=SplitName.TEST, n=self._examples("test", t))   # D-027, review #7
+                if zs is not None:
+                    option.setdefault("old_task_zero_shot", {})[t] = zs
+                option["old_drops"][t] = criteria.task_drop(pre, post, zs)
             option.update(adapters_after=len(candidates), training_seconds=train_seconds + fusion["wall_seconds"],
                           stored_bytes=base_bytes - entry.delta.storage_bytes() + fused.storage_bytes(),
                           fusion=fusion)

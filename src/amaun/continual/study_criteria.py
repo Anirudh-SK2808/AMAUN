@@ -101,6 +101,31 @@ def relative_drop(standalone: float, post: float) -> float:
     return max(0.0, (standalone - post) / standalone)
 
 
+def gain_retention(post: float, reference: float, zero_shot: float) -> float:
+    """Interval-scale counterpart of :func:`relative_score` (D-027): the share of ``reference``'s gain
+    over zero-shot that ``post`` keeps, so ``>= eq`` is exactly ``post >= equivalence_bar(reference,
+    zero_shot=...)``.  With no gain (``reference <= zero_shot``) it is sign-safe against
+    ``|reference|``, as :func:`gain_drop` is: ``gain_drop == max(0, 1 - gain_retention)`` always."""
+    gain = reference - zero_shot
+    if gain > 0:
+        return (post - zero_shot) / gain
+    if reference:
+        return 1.0 + (post - reference) / abs(reference)
+    return 1.0 if post >= reference else 0.0
+
+
+def task_retention(post: float, reference: float, zero_shot: float | None = None) -> float:
+    """How much of ``reference`` an option keeps on one task: :func:`gain_retention` for an
+    interval-scale metric (``zero_shot`` given, D-027), else :func:`relative_score`."""
+    return relative_score(post, reference) if zero_shot is None else gain_retention(post, reference, zero_shot)
+
+
+def task_drop(standalone: float, post: float, zero_shot: float | None = None) -> float:
+    """Forgetting of one task: :func:`gain_drop` for an interval-scale metric (``zero_shot`` given,
+    D-027), else :func:`relative_drop`."""
+    return relative_drop(standalone, post) if zero_shot is None else gain_drop(standalone, post, zero_shot)
+
+
 def is_beneficial(relative_new: float, max_old_drop: float, *, equivalence: float = EQUIVALENCE,
                   forgetting: float = FORGETTING) -> bool:
     """The measured supervision label (D-019): new task kept within 2 %, no old task down > 1 %."""

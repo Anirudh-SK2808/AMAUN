@@ -184,8 +184,12 @@
   probe on 2 rows 31.2 / 33.7 (Gemma), 25.2 / 26.6 (Ministral). Gemma's 33.7 + the vLLM server's
   27.9 + the CUDA context is about 63 GiB of the 80 GB card. Reports:
   `results/memory/probe_{gemma-4-e4b,ministral-3-8b}_testvm_2026-12-18.json` (local, gitignored).
-- [ ] Open for the authors: #7 in Phases 3/5 and the federated phase; #8 (divergence on 2 examples);
-  section 3B cuts on day one (`compress_val` random order only; federated 4 clients only).
+- [x] #7 and #8 decided (D-036, 2026-12-18). #7: ELI5 (the only interval-scale task) judged by its
+  gain over zero-shot in Phase 3 (labels, utility targets, reuse gap), Phase 5's FUSE forgetting
+  and `compress_val`'s relative scores; ratio tasks and Study 1 unchanged; the federated phase has
+  no ELI5. #8: divergence kept on the first 2 probe examples, verified identical in Study 1's run
+  commits (`e5a413c`–`4c84ec5`); to be described as such. *Test:* `tests/test_interval_scale_rules.py`.
+- [ ] Section 3B cuts on day one (`compress_val` random order only; federated 4 clients only).
 
 ## Before any Study 2 TEST read
 

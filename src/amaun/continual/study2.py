@@ -631,19 +631,23 @@ class Study2(FullStudy):
             return self._measure(delta, task, split=SplitName.VALIDATION, n=self._examples("label", task),
                                  label=label)["primary_score"]
 
-        def relative(post: float, pre: float) -> float:
-            return criteria.relative_score(post, pre)
+        def relative(post: float, pre: float, task: str) -> float:
+            # D-027 (code review #7): an interval-scale task keeps a share of its gain over zero-shot.
+            zero_shot = self._zero_shot(task, split=SplitName.VALIDATION, n=self._examples("label", task))
+            return criteria.task_retention(post, pre, zero_shot)
 
         built: dict[str, tuple[AdapterDelta, dict[str, Any]]] = {}
         new_alone = val(own_delta, task_id, f"cval:{name}:{task_id}:temp")
         measured: dict[str, dict[str, float]] = {
-            criteria.BACKBONE: {task_id: relative(val(None, task_id, f"cval:{name}:{task_id}:backbone"), new_alone)}}
+            criteria.BACKBONE: {task_id: relative(val(None, task_id, f"cval:{name}:{task_id}:backbone"), new_alone,
+                                                  task_id)}}
         for host in hosts:
             entry = by_id[host]
             fused, record = self._fuse_with(self.selected, entry, own_delta, task_id, f"cval-{name}-{index:02d}-{host}")
-            scores = {task_id: relative(val(fused, task_id, f"cval:{name}:{host}:{task_id}"), new_alone)}
+            scores = {task_id: relative(val(fused, task_id, f"cval:{name}:{host}:{task_id}"), new_alone, task_id)}
             for t in entry.metadata.tasks_served:
-                scores[t] = relative(val(fused, t, f"cval:{name}:{host}:{t}"), val(entry.delta, t, f"cval:{name}:{host}:{t}:pre"))
+                scores[t] = relative(val(fused, t, f"cval:{name}:{host}:{t}"), val(entry.delta, t, f"cval:{name}:{host}:{t}:pre"),
+                                     t)
             measured[f"FUSE:{host}"] = scores
             built[f"FUSE:{host}"] = (fused, record)
             del fused
@@ -657,7 +661,7 @@ class Study2(FullStudy):
             for source in (keep, merged):
                 for t in source.metadata.tasks_served:
                     scores[t] = relative(val(fused, t, f"cval:{name}:{keep.adapter_id}+{merged.adapter_id}:{t}"),
-                                         val(source.delta, t, f"cval:{name}:{source.adapter_id}:{t}:pre"))
+                                         val(source.delta, t, f"cval:{name}:{source.adapter_id}:{t}:pre"), t)
             measured[f"{criteria.COMPRESS}:{keep.adapter_id}+{merged.adapter_id}"] = scores
             built[f"{criteria.COMPRESS}:{keep.adapter_id}+{merged.adapter_id}"] = (fused, record)
             del fused

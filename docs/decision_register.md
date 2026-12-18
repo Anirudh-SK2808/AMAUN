@@ -1334,8 +1334,9 @@ predictions (Eq. 17) compute the merged adapter's own probes once per step, not 
 gradient probe runs in train mode, so its dropout draws depend on the call order, as before.)
 
 **Not changed, open for the authors.** #7 for Phases 3 and 5 and the federated phase (longform's
-forgetting is a plain ratio there, inherited from Study 1; D-027 covered the stream); #8 the
-divergence feature uses the first 2 probe examples (inherited; more costs compute); section 3B's
+forgetting is a plain ratio there, inherited from Study 1; D-027 covered the stream) and #8 the
+divergence feature uses the first 2 probe examples (inherited; more costs compute): both decided
+on 2026-12-18 in D-036 (#7 fixed, #8 kept); section 3B's
 config cuts, to be decided on day one from the real projection (the two that keep every review
 point: `compress_val` on the random order only, federated with 4 clients only). #6's single CE task
 and pair direction are D-032's registered design.
@@ -1348,6 +1349,49 @@ and pair direction are D-032's registered design.
 `tests/test_vllm_export.py` (reload adapts exactly the exported modules).
 
 ---
+
+## D-036 — ELI5 judged by its gain in every Study 2 rule; the divergence probe kept (code review #7, #8)
+
+**Status:** `RESOLVED` 2026-12-18 — decided by the authors before any Study 2 run or TEST read.
+
+**#7: D-027's gain rule wherever a rule reads ELI5.** `longform` (ELI5) is the only Study 2 task whose
+primary metric is on an interval scale (rescaled BERTScore-F1; Study 1's dedicated adapter scored
+−0.13 against the backbone's −0.11). D-027 judged it by its gain over zero-shot in Phase 5's
+equivalence bar and in the streams; three other rules still used ratios, which on this scale read
+the metric's arbitrary zero rather than the task: a drop from a score ≤ 0 is always 0 (a fusion
+that damages ELI5 shows no forgetting), a drop from a small positive score is magnified, and a
+retention check against a score ≤ 0 is pass/fail. In Study 1 ELI5 was a held-out task, never a
+host, so these rules never read it; in Study 2 it is a seed adapter (`seed-longform`), so they do:
+
+- Phase 3 (`_pair_entries`): 22 of the 132 supervision pairs (11 with ELI5 as host, 11 as the new
+  task), plus any fused-host pair that includes it: their labels (D-019), the utility model's
+  targets (`primary_score`, `forgetting`) and the reuse gate's measured gap. (Phase 2 shares the
+  code but pairs only sum, qa and sentiment.)
+- Phase 5 (`_measure_option`): the forgetting of a FUSE option into a host that serves ELI5, which
+  enters each held-out task's acceptability and oracle.
+- Phase 6 `compress_val` (`compress_val_decision`): the relative score of every task it measures.
+
+Each now uses `criteria.task_retention` / `task_drop`: for an interval-scale metric, the share of
+the reference's gain over the backbone's score on the same examples (`gain_retention`, `gain_drop`;
+retention ≥ 0.98 is exactly D-027's equivalence bar, and drop = max(0, 1 − retention)); with no gain
+(reference ≤ zero-shot), sign-safe against |reference|, as `gain_drop` already was. Every
+ratio-scale task is unchanged, and so is Study 1 (no interval-scale host or pair). The zero-shot
+score is one cached backbone measurement per (task, split, example count); Phase 3 records it in
+`measured_validation.zero_shot`, Phase 5 in `old_task_zero_shot`. The federated phase has no
+interval-scale task (its 13 tasks exclude `longform`), so it is unaffected. *Test:*
+`tests/test_interval_scale_rules.py` (the rules against D-027's bar; Phase 3 with ELI5 as host and
+as new task; ratio tasks unchanged and no zero-shot measured for them; Phase 5's FUSE into the ELI5
+adapter; compress_val).
+
+**#8: the divergence features stay on the first probe batch (2 examples).** `d_hidden` and `D_out`
+(idea.md S4.1) are averaged over the first 2-example SUPPORT probe batch, not the 16 that
+`features.semantic.hidden_probe_examples` and the formula's N suggest. Kept because Study 1 computed
+them the same way: `probe_semantic_divergence(..., probe[:1], ...)` over 2-example batches is in
+every commit of Study 1's run (`e5a413c` to `4c84ec5`), unchanged since the first commit
+(`2344e25`), and the function is unchanged since. Study 2 therefore tests the AMAUN that Study 1
+reported. The effect is noise in two features, the same for every candidate, so it favours no
+option; if anything it weakens AMAUN's decisions, not the baselines' (which use no features). Both
+studies must describe it as computed on 2 probe examples.
 
 ## Summary
 
@@ -1387,4 +1431,5 @@ and pair direction are D-032's registered design.
 | D-032 | Study 2 design as implemented: task pool, criteria, amaun_v2, cap-aware rule, gate, CV, streams, baselines, federated, scoring path | RESOLVED 2026-12-17 (reviewed by the authors; vLLM rule amended 2026-12-18: identical text not judged) | — |
 | D-033 | Study 2 reporting protocol: which runs count, seed aggregates, paired (task, seed) bootstrap, primary `amaun_v2` vs `always_separate` with TOST δ = 0.02 | RESOLVED 2026-12-17 (approved by the authors; rule 4 amended by D-034) | — |
 | D-034 | Study 2 reduced to the review's points: seeds per backbone (Qwen 3, Gemma and Ministral 1), adversarial orders on Qwen only, baselines on the random order, 4 stream policies, K = 10, federated seed 1234; memory rule: gradient checkpointing and the output loss in chunks | RESOLVED 2026-12-17 (decided by the authors; memory rule's second part 2026-12-18) | — |
-| D-035 | Code review fixes before launch: gradient-probe memory, re-compression crash, projection priced per path, both-roles holdout, stream merge counts, baselines' longform forgetting, gate draws, federated shards; 3A caching | RESOLVED 2026-12-18 (approved by the authors; #7 for P3/P5/federated, #8 and 3B open) | — |
+| D-035 | Code review fixes before launch: gradient-probe memory, re-compression crash, projection priced per path, both-roles holdout, stream merge counts, baselines' longform forgetting, gate draws, federated shards; 3A caching | RESOLVED 2026-12-18 (approved by the authors; #7 and #8 decided in D-036; 3B open for day one) | — |
+| D-036 | ELI5 judged by its gain over zero-shot in Phase 3, Phase 5's forgetting and compress_val (review #7); divergence features kept on 2 probe examples, as in Study 1 (review #8) | RESOLVED 2026-12-18 (decided by the authors) | — |
