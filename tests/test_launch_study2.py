@@ -58,12 +58,32 @@ def test_status_and_resume_flag(tmp_path: Path):
 
 def test_live_lock_means_running_and_stale_lock_is_ignored(tmp_path: Path):
     job = launch.plan(tmp_path, "actual", "study2")[0][0]
-    _write(launch.lock_path(job), {"pid": os.getpid()})
-    assert launch.status(job) == "running"
+    # The job's own run script, started before its lock was written: running.
+    owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "scripts/run_study2.py"])
+    try:
+        time.sleep(0.5)
+        _write(launch.lock_path(job), {"pid": owner.pid, "started": time.time()})
+        assert launch.status(job) == "running"
+        # The same PID, but the process started after the lock was written (a later boot's): stale.
+        _write(launch.lock_path(job), {"pid": owner.pid, "started": time.time() - 3600})
+        assert launch.status(job) == "new"
+    finally:
+        owner.kill()
+        owner.wait()
+    # A live PID that is another program now (after a container restart PIDs start again from 1).
+    _write(launch.lock_path(job), {"pid": os.getpid(), "started": time.time()})
+    assert launch.status(job) == "new"
     dead = subprocess.Popen([sys.executable, "-c", "pass"])
     dead.wait()
     _write(launch.lock_path(job), {"pid": dead.pid})
     assert launch.status(job) == "new"
+
+
+def test_the_relaunch_script_is_valid_bash():
+    script = ROOT / "scripts" / "relaunch_study2.sh"
+    assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
+    text = script.read_text()
+    assert "--vllm-retry-minutes" in text and "stale-locks" in text and "client-*" in text
 
 
 def test_dry_run_prints_the_plan(tmp_path: Path):

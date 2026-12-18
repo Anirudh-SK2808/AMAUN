@@ -287,4 +287,16 @@
   JSONs) is written atomically, the bytes unchanged (`amaun.utils.atomic`). The full queue starts at
   the 2026-12-19 restart (machine free); this boot is marked recovered so nothing starts before.
   *Test:* `tests/test_restart_safety.py`, `tests/test_launch_study2.py` (retry, missing snapshot).
+  Review of `a6aac73` (pasted, 2026-12-18), each point checked: (1) real -- a lock's PID was taken
+  as its owner whenever alive, but PIDs restart from 1 in a restarted container, so a run killed at
+  one restart could be skipped at the next ("running under another launcher"); a lock now counts
+  only if its PID is this job's `scripts/run_*.py` or `scripts/launch_study2.py` and started no
+  later than the lock was written, and the relaunch script (now `scripts/relaunch_study2.sh`,
+  linked as `<deploy>/relaunch.sh`) moves stale locks aside when nothing of Study 2 is alive;
+  (2) Gemma's Phase 0 peak is 33.9 GiB (Ministral 28.6, Qwen 13.0): with a 0.5 share (39.8 GiB)
+  about 4-5 GiB of a free card remain, untested by Phase 0 (it ran at 0.36); the share is
+  `VLLM_SHARE` (default 0.5, the owner's choice); (3) no zombies (`poll()` and `stop_server` reap);
+  lock writes now atomic; (4) `fsync` before every atomic rename and of the directory after it
+  (a host crash, not only a restart); orphaned vLLM export folders (`client-*`, up to ~2 GB per
+  killed job; 241 MB from attempt 2 found) are removed by the relaunch script when nothing is alive.
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).

@@ -353,8 +353,8 @@ def test_measurement_saves_are_throttled_but_units_save_at_once(tmp_path, monkey
     state = StudyState.__new__(StudyState)
     state.path, state.elapsed_before = tmp_path / "state.json", 0.0
     state.state = {"units": {}, "caches": {}, "phases": {}}
-    real = Path.write_text
-    monkeypatch.setattr(Path, "write_text", lambda self, text, *a, **k: (writes.append(self.name), real(self, text))[1])
+    real = module.atomic_write_text            # state.json is written atomically (restart safety)
+    monkeypatch.setattr(module, "atomic_write_text", lambda path, text: (writes.append(Path(path).name), real(path, text))[1])
     now = [0.0]
     monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
     state.save_soon()                 # first save

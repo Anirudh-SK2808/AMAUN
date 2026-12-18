@@ -48,6 +48,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from amaun.utils.atomic import atomic_write_text  # noqa: E402  (after the path insert)
+
 #: Longest first: the rough H100 projection (D-032) puts Ministral at about 2x Gemma and 5x Qwen.
 BACKBONES = ("ministral-3-8b-instruct", "gemma-4-e4b-it", "qwen2.5-1.5b-instruct")
 FEDERATED_BACKBONES = ("qwen2.5-1.5b-instruct",)
@@ -96,19 +98,62 @@ def run_dir(results_root: Path, run_mode: str, experiment_id: str, backbone: str
     return results_root / run_mode / f"{experiment_id}-{backbone}-s{seed}"
 
 
+def _command_line(pid: int) -> str:
+    proc = Path(f"/proc/{pid}/cmdline")
+    try:
+        if proc.exists():
+            return proc.read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
+    return subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+
+
+def _process_start(pid: int) -> float | None:
+    """When ``pid`` started (epoch seconds), or None if it does not exist / cannot be read."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        ticks = int(stat.rsplit(")", 1)[1].split()[19])          # field 22, starttime
+        boot = next(float(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+        return boot + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):
+        pass
+    out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    try:
+        return time.mktime(time.strptime(out, "%a %b %d %H:%M:%S %Y")) if out else None
+    except ValueError:
+        return None
+
+
+def lock_owner_alive(held: dict, job: Job) -> bool:
+    """Whether the process a lock names is still the one that wrote it.  After a container restart PIDs
+    start again from 1, so a dead job's PID is soon another process's (sshd, MPS, the hook, a vLLM
+    server, ...): the owner must be alive, be this job's run script or a launcher, and have started no
+    later than the lock was written.  A process of a later boot fails the last test."""
+    pid = int(held["pid"])
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass                      # alive, another user's: judged by its command line and start below
+    line = _command_line(pid)
+    if not (job.script in line or "scripts/launch_study2.py" in line):     # not e.g. tests/test_launch_study2.py
+        return False
+    started, began = held.get("started"), _process_start(pid)
+    return started is None or began is None or began <= float(started) + 5.0
+
+
 def status(job: Job) -> str:
     """``done`` | ``running`` | ``resume`` | ``new`` from the run directory alone."""
     ds = job.run_dir / "decision_study"
     lock = lock_path(job)
     if lock.exists():
         try:
-            pid = int(json.loads(lock.read_text())["pid"])
-            os.kill(pid, 0)
-            return "running"
-        except PermissionError:
-            return "running"      # alive, owned by another user
-        except (ValueError, KeyError, ProcessLookupError, json.JSONDecodeError):
-            pass                  # stale: the process is gone
+            if lock_owner_alive(json.loads(lock.read_text()), job):
+                return "running"
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            pass                  # stale: the process is gone, or the PID is another process's now
     if job.kind == "study":
         summary = ds / "summary.json"
         if summary.exists():
@@ -337,8 +382,8 @@ def start_server(job: Job, gpu: str, slot: int, spec: ServerSpec, log_dir: Path,
                                env={**os.environ, "CUDA_VISIBLE_DEVICES": gpu}, start_new_session=True)
     log.close()
     lock = lock_path(job)
-    lock.write_text(json.dumps({"pid": os.getpid(), "gpu": gpu, "started": time.time(),
-                                "server_pid": process.pid, "server_url": url}))
+    atomic_write_text(lock, json.dumps({"pid": os.getpid(), "gpu": gpu, "started": time.time(),
+                                        "server_pid": process.pid, "server_url": url}))
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--watch-server", str(lock), str(process.pid)],
                      cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     deadline = time.time() + timeout
@@ -413,8 +458,8 @@ def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: li
             _log(f"[gpu {gpu}] {job.name}: start ({state}) {' '.join(cmd[1:])}")
             with open(logs / f"{job.name}.log", "a") as log:
                 process = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, env=env)
-                lock_path(job).write_text(json.dumps({"pid": process.pid, "gpu": gpu, "started": time.time(),
-                                                      **lock}))
+                atomic_write_text(lock_path(job), json.dumps({"pid": process.pid, "gpu": gpu,
+                                                              "started": time.time(), **lock}))
                 code = process.wait()
         finally:
             if server is not None:

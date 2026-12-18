@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from amaun.errors import PreconditionError
+from amaun.utils.atomic import atomic_write_text
 
 
 class StudyCheckpoint:
@@ -77,9 +78,9 @@ class StudyCheckpoint:
         if elapsed is not None:
             self.state["elapsed_seconds"] = self.elapsed_before + elapsed
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.state, indent=1, default=str))
-        os.replace(tmp, self.path)       # atomic: a crash mid-write never leaves a torn checkpoint
+        # Atomic and flushed (amaun.utils.atomic): a restart or a host crash mid-write never leaves a
+        # torn or empty checkpoint.
+        atomic_write_text(self.path, json.dumps(self.state, indent=1, default=str))
         self._saved_at = time.monotonic()
 
     def save_soon(self, *, elapsed: float | None = None, every_seconds: float = 60.0) -> None:

@@ -231,8 +231,16 @@ def test_the_resume_flag_comes_from_the_state_before_the_lock(tmp_path):
     (job.run_dir / "decision_study" / "checkpoint").mkdir(parents=True)
     (job.run_dir / "decision_study" / "checkpoint" / "state.json").write_text("{}")
     launch.lock_path(job).parent.mkdir(parents=True, exist_ok=True)
-    launch.lock_path(job).write_text(json.dumps({"pid": os.getpid()}))            # the launcher's own lock
-    assert launch.status(job) == "running"
+    # The launcher's own lock (written while its server starts): the PID is a live scripts/launch_study2.py.
+    import subprocess, sys, time
+    launcher = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "scripts/launch_study2.py"])
+    try:
+        time.sleep(0.5)
+        launch.lock_path(job).write_text(json.dumps({"pid": launcher.pid, "started": time.time()}))
+        assert launch.status(job) == "running"
+    finally:
+        launcher.kill()
+        launcher.wait()
     cmd = launch.command(job, config="c", run_mode="actual", results_root=tmp_path, python="py", state="resume")
     assert "--resume" in cmd
 
