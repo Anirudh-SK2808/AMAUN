@@ -306,5 +306,9 @@
   truncation. Overrides in `study2.yaml` only (Study 1 untouched). The changed tasks' train /
   validation / support splits are drawn afresh (the split hash includes the prompt); TEST rows stay.
   All runs restart from Phase 0; the evening run is archived. *Test:* `tests/test_answer_format_d038.py`.
-- [ ] Re-run `--prepare-only` on the run host with D-038 (irony and GSM8K use their whole pools).
+- [x] `--prepare-only` on the run host with D-038 (2026-12-19, `e96961d`): all 24 tasks built, none blocked,
+  leakage audit clean; irony 2062/400/400 and GSM8K 5973/750/750 at their designed sizes. Split digests
+  changed for exactly the 16 tasks whose prompts changed; the 8 others (sum, xsum, billsum, instr,
+  longform, ner, fewnerd, gsm8k) are byte-identical to before. The pre-D-038 runs are archived on the
+  host (`results/actual/pre-d038-041c56a`, `adapters/actual/pre-d038-041c56a`).
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).
