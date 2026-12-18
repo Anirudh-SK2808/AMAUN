@@ -130,6 +130,11 @@ def _spec(tmp_path: Path):
     return launch.ServerSpec(snapshot, "abc123", 0.35)
 
 
+def _in_slot(url: str, slot: int) -> bool:
+    first = launch.VLLM_BASE_PORT + launch.VLLM_PORTS_PER_SLOT * slot
+    return int(url.rsplit(":", 1)[1]) in range(first, first + launch.VLLM_PORTS_PER_SLOT)
+
+
 def _gone(pid: int, wait: float = 10.0) -> bool:
     deadline = time.time() + wait
     while time.time() < deadline:
@@ -154,7 +159,7 @@ def test_server_serves_its_snapshot_then_stops(tmp_path, fake_server):
     launch.lock_path(job).parent.mkdir(parents=True)
     process, url = launch.start_server(job, "0", 42, spec, tmp_path, timeout=30, poll=0.2)
     try:
-        assert url == f"http://127.0.0.1:{launch.VLLM_BASE_PORT + 420}"
+        assert _in_slot(url, 42)            # the slot's own range (a port held by anything else is skipped)
         assert launch.served_root(url) == str(spec.model_path)
         assert json.loads(launch.lock_path(job).read_text())["server_pid"] == process.pid
     finally:
@@ -231,7 +236,7 @@ def test_run_chain_hands_the_job_its_server_and_stops_it_after(tmp_path, fake_se
     launch.run_chain([job], "7", args, failures, slot=45, servers={job.backbone: spec})
     seen = json.loads(out.read_text())
     assert failures == []
-    assert seen["url"] == f"http://127.0.0.1:{launch.VLLM_BASE_PORT + 450}" and seen["gpu"] == "7"
+    assert _in_slot(seen["url"], 45) and seen["gpu"] == "7"
     assert seen["lock"]["server_url"] == seen["url"] and seen["lock"]["pid"] != os.getpid()
     assert _gone(seen["lock"]["server_pid"]) and not launch.lock_path(job).exists()
     # Without servers (backend hf) nothing is started and the run gets no address.
@@ -259,3 +264,56 @@ def test_dry_run_lists_each_backbones_server_when_vllm_scores(tmp_path):
     servers = [line for line in done.stdout.splitlines() if "vLLM server for" in line]
     assert [line.split()[3].rstrip(":") for line in servers] == list(launch.BACKBONES)
     assert all("/snapshots/" in line and " 8100 0.35" in line for line in servers)
+
+
+# --------------------------------------------------------------------------------------
+# --stop-after: Phase 0 (the time projection) for every run before any training
+# --------------------------------------------------------------------------------------
+
+STOPPED_RUN = textwrap.dedent("""
+    import json, sys, pathlib
+    run_dir, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+    out.write_text(json.dumps(sys.argv[3:]))
+    ds = run_dir / "decision_study"
+    (ds / "checkpoint").mkdir(parents=True, exist_ok=True)
+    (ds / "checkpoint" / "state.json").write_text(json.dumps({"phases": {"P0": "done"}}))
+    (ds / "summary.json").write_text(json.dumps({"P0": {"ok": True}, "stopped_after": "P0", "failures": []}))
+""")
+
+
+def test_stop_after_is_passed_to_studies_only(tmp_path):
+    study, federated = launch.plan(tmp_path, "actual", "study2")[6]
+    cmd = launch.command(study, config="c.yaml", run_mode="actual", results_root=tmp_path, python="py",
+                         stop_after="P0")
+    assert cmd[-2:] == ["--stop-after", "P0"]
+    assert "--stop-after" not in launch.command(federated, config="c.yaml", run_mode="actual",
+                                                results_root=tmp_path, python="py", stop_after="P0")
+    assert "--stop-after" not in launch.command(study, config="c.yaml", run_mode="actual", results_root=tmp_path,
+                                                python="py")
+
+
+def test_a_study_stopped_after_p0_succeeds_and_its_federated_phase_waits(tmp_path, monkeypatch):
+    study, federated = launch.plan(tmp_path, "actual", "study2")[6]
+    run, out = tmp_path / "stopped_run.py", tmp_path / "argv.json"
+    run.write_text(STOPPED_RUN)
+    started, real_command = [], launch.command
+
+    def command(job, **kw):
+        started.append(job.name)
+        return [sys.executable, str(run), str(job.run_dir), str(out), "--stop-after", kw["stop_after"]]
+
+    monkeypatch.setattr(launch, "command", command)
+    args = argparse.Namespace(config="c.yaml", run_mode="actual", results_root=tmp_path, python=sys.executable,
+                              vllm_start_timeout=30, stop_after="P0")
+    failures: list[str] = []
+    launch.run_chain([study, federated], "0", args, failures)
+    assert failures == [] and started == [study.name]                    # federated not started
+    assert launch.phase_done(study, "P0") and launch.status(study) == "resume"
+    launch.run_chain([study, federated], "0", args, failures)          # P0 done: nothing to start again
+    assert started == [study.name] and failures == []
+    # Without --stop-after the same job is resumed (Phase 1 on), as any unfinished run.
+    assert "--resume" in real_command(study, config="c.yaml", run_mode="actual", results_root=tmp_path, python="py")
+
+
+def test_first_slot_moves_a_second_launchers_ports():
+    assert launch.free_port(47) >= launch.VLLM_BASE_PORT + 470

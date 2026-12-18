@@ -132,7 +132,11 @@
   longest first (Ministral, Gemma, Qwen; seed 1234 first), Qwen's federated chained to its study;
   restart-safe (done skipped, unfinished resumed, a live lock never doubled). *Test:*
   `tests/test_launch_study2.py` (4 tests; local, 2026-12-17). Each job's vLLM scoring server since
-  2026-12-18 (see Scoring path).
+  2026-12-18 (see Scoring path). `--stop-after P0` (run script and launcher, 2026-12-18): Phase 0
+  (preflight and time projection) for every run before any training, resumable from Phase 1 under
+  the same config hash (dummy: stopped after P0 in 12 s, then `--resume` ran P1-P7 with P0 kept, no
+  failures); federated phases wait; `--first-slot` gives a second launcher its own ports. *Test:*
+  `tests/test_stop_after.py`, `tests/test_launch_study2.py`.
 
 ## Reduced design (D-034)
 

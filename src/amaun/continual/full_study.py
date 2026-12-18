@@ -1611,7 +1611,12 @@ class FullStudy(DecisionStudy):
         for assignment in self.study.initial_adapters:
             self.runner.ensure_representation(assignment.task_id)
 
-    def run(self) -> dict[str, Any]:
+    def run(self, stop_after: str | None = None) -> dict[str, Any]:
+        """Phases 0-7, each skipped when its checkpoint says it is done.  ``stop_after`` ends the session
+        once that phase is done (e.g. ``P0``: the time projection before any training), leaving the
+        run resumable from the next phase under the same config hash."""
+        if stop_after is not None and stop_after not in PHASES:
+            raise ValueError(f"stop_after must be one of {PHASES}, not {stop_after!r}")
         summary: dict[str, Any] = {
             "run_mode": self.cfg.run_mode.value, "is_reportable": self.cfg.run_mode.is_reportable,
             "experiment_id": self.cfg.experiment_id, "seed": self.cfg.seed, "config_hash": self.cfg.config_hash,
@@ -1630,6 +1635,9 @@ class FullStudy(DecisionStudy):
         for phase, function in steps:
             if self.ckpt.phase_done(phase):
                 summary[phase] = self.ckpt.unit(f"phase:{phase}")
+                if phase == stop_after:
+                    summary["stopped_after"] = phase
+                    break
                 continue
             if not self.clock.allows(phase):
                 summary["aborted"] = f"time budget exhausted before {phase}"
@@ -1649,6 +1657,9 @@ class FullStudy(DecisionStudy):
             self.ckpt.state["failures"] = list(self.failures)       # survives a resume (review 3.3)
             self.ckpt.save_unit(f"phase:{phase}", result, elapsed=self._elapsed())
             self.ckpt.mark_phase(phase, elapsed=self._elapsed())
+            if phase == stop_after:
+                summary["stopped_after"] = phase
+                break
         if "aborted" not in summary:
             assert_fingerprint_unchanged(self.backbone.model, self.backbone.fingerprint, phase="full_study")
             summary["backbone_fingerprint_unchanged"] = True

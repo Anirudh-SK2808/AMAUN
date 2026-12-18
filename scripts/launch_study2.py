@@ -141,8 +141,17 @@ def plan(results_root: Path, run_mode: str, experiment_id: str, backbones=BACKBO
     return items
 
 
+def phase_done(job: Job, phase: str) -> bool:
+    """Whether the job's checkpoint records ``phase`` as done (a session stopped with --stop-after)."""
+    state = job.run_dir / "decision_study" / "checkpoint" / "state.json"
+    try:
+        return json.loads(state.read_text()).get("phases", {}).get(phase) == "done"
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+
+
 def command(job: Job, *, config: str, run_mode: str, results_root: Path, python: str,
-            state: str | None = None) -> list[str]:
+            state: str | None = None, stop_after: str | None = None) -> list[str]:
     """The job's command line.  ``state`` is the job's :func:`status` taken *before* this launcher
     wrote its lock (review 1.2): once the lock names the launcher, ``status`` reads ``running``, and
     a resumable job would start without ``--resume`` and refuse its own checkpoint."""
@@ -151,6 +160,8 @@ def command(job: Job, *, config: str, run_mode: str, results_root: Path, python:
            "--seed", str(job.seed), "--device", "cuda", "--results-root", str(results_root)]
     if job.kind == "federated" or state == "resume":
         cmd.append("--resume")
+    if stop_after is not None and job.kind == "study":
+        cmd += ["--stop-after", stop_after]
     return cmd
 
 
@@ -341,11 +352,19 @@ def start_server(job: Job, gpu: str, slot: int, spec: ServerSpec, log_dir: Path,
 
 def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: list[str], slot: int = 0,
               servers: dict[str, ServerSpec] | None = None) -> None:
-    """Run a chain on one slot; ``servers`` (backbone -> spec) gives each job a scoring server."""
+    """Run a chain on one slot; ``servers`` (backbone -> spec) gives each job a scoring server.
+    With ``--stop-after`` a study job succeeds once that phase is done, and federated phases wait."""
+    stop_after = getattr(args, "stop_after", None)
     for job in chain:
         state = status(job)
         if state == "done":
             _log(f"[gpu {gpu}] {job.name}: done, skipped")
+            continue
+        if stop_after is not None and job.kind == "federated":
+            _log(f"[gpu {gpu}] {job.name}: not run (--stop-after {stop_after})")
+            continue
+        if stop_after is not None and phase_done(job, stop_after):
+            _log(f"[gpu {gpu}] {job.name}: {stop_after} already done, skipped")
             continue
         if state == "running":
             _log(f"[gpu {gpu}] {job.name}: running under another launcher; chain left to it")
@@ -371,7 +390,7 @@ def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: li
         code: int | None = None
         try:
             cmd = command(job, config=args.config, run_mode=args.run_mode, results_root=args.results_root,
-                          python=args.python, state=state)
+                          python=args.python, state=state, stop_after=stop_after)
             _log(f"[gpu {gpu}] {job.name}: start ({state}) {' '.join(cmd[1:])}")
             with open(logs / f"{job.name}.log", "a") as log:
                 process = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, env=env)
@@ -384,14 +403,16 @@ def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: li
                 server.wait()
             # Never leave a lock naming this (live) launcher behind, even if the job failed to start.
             lock_path(job).unlink(missing_ok=True)
-        if code != 0 or status(job) != "done":
+        finished = status(job) == "done" or (stop_after is not None and phase_done(job, stop_after))
+        if code != 0 or not finished:
             failures.append(f"{job.name} (exit {code}, status {status(job)})")
             _log(f"[gpu {gpu}] {job.name}: FAILED (exit {code}); see {logs / (job.name + '.log')}; chain stopped")
             return                 # a federated phase needs its study
         summary = job.run_dir / "decision_study" / ("summary.json" if job.kind == "study" else "federated_summary.json")
         recorded = json.loads(summary.read_text())
         problems = {k: len(recorded.get(k) or []) for k in ("failures", "skipped") if recorded.get(k)}
-        _log(f"[gpu {gpu}] {job.name}: done" + (f"; recorded {problems} (see {summary})" if problems else ""))
+        stopped = f" (stopped after {recorded['stopped_after']})" if recorded.get("stopped_after") else ""
+        _log(f"[gpu {gpu}] {job.name}: done{stopped}" + (f"; recorded {problems} (see {summary})" if problems else ""))
 
 
 def main() -> int:
@@ -411,6 +432,12 @@ def main() -> int:
                         help="each scoring server's share of its GPU (D-034: 0.35; less for two slots on one GPU)")
     parser.add_argument("--vllm-start-timeout", type=float, default=1800.0,
                         help="seconds a scoring server may take to load before its job fails")
+    parser.add_argument("--stop-after", choices=("P0", "P1", "P2", "P3", "P4", "P5", "P6"), default=None,
+                        help="end each study once this phase is done (P0: preflight and time projection); "
+                             "federated phases wait; launching again without it resumes the runs")
+    parser.add_argument("--first-slot", type=int, default=0,
+                        help="number of this launcher's first slot (its servers' port range), so two "
+                             "launchers on one host, one per GPU, never pick the same port")
     args = parser.parse_args()
     if not args.results_root.is_absolute():
         args.results_root = ROOT / args.results_root
@@ -446,7 +473,7 @@ def main() -> int:
                 chain = work.get_nowait()
             except queue.Empty:
                 return
-            run_chain(chain, gpu, args, failures, slot=index, servers=servers)
+            run_chain(chain, gpu, args, failures, slot=args.first_slot + index, servers=servers)
 
     threads = [threading.Thread(target=slot, args=(gpu, index), daemon=False) for index, gpu in enumerate(args.gpus)]
     for i, thread in enumerate(threads):

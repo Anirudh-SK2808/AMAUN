@@ -38,6 +38,9 @@ def main() -> int:
                         help="build, cap and audit the splits, print their sizes, and exit")
     parser.add_argument("--resume", action="store_true",
                         help="continue the run recorded in decision_study/checkpoint/state.json")
+    parser.add_argument("--stop-after", choices=("P0", "P1", "P2", "P3", "P4", "P5", "P6"), default=None,
+                        help="end the session once this phase is done (P0: preflight and time projection only); "
+                             "the run continues later with --resume")
     args = parser.parse_args()
     if args.run_mode == "actual" and not args.backbone:   # code review #11: the config's default
         # model is not a Study 2 backbone (dummy runs pick the tiny model themselves)
@@ -79,10 +82,16 @@ def main() -> int:
     backbone = load_backbone(cfg)
     study = Study2(cfg=cfg, backbone=backbone, tasks=data.tasks, splits=data.splits, tracker=tracker,
                       resume=args.resume, data_payload=data_payload)
-    summary = study.run()
+    summary = study.run(stop_after=args.stop_after)
     if summary.get("aborted"):
         print(f"\nABORTED: {summary['aborted']}")
         return 3
+    if summary.get("stopped_after"):
+        projection = (summary.get("P0") or {}).get("time_projection") or {}
+        print(f"\nstopped after {summary['stopped_after']} as asked; continue with --resume. "
+              f"Projected total: {projection.get('total_hours')} h (fits: {projection.get('fits')})")
+        print(f"results: {tracker.paths.root}")
+        return 0
     print(f"\nbackbone {cfg.backbone.name}, seed {cfg.seed}; policy comparison (descriptive):")
     print(json.dumps((summary.get("P5") or {}).get("policy_comparison"), indent=2, default=str))
     print(f"total wall time: {summary['total_wall_seconds'] / 3600:.2f} h (budget {summary['time_budget_hours']} h)")
