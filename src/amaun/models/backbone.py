@@ -101,7 +101,8 @@ class LoadedBackbone:
     run_mode: RunMode
     device: str
     fingerprint: str
-    frozen_parameter_count: int
+    frozen_tensor_count: int        # parameter tensors frozen (338 on Qwen2.5-1.5B)
+    frozen_weight_count: int        # scalar weights frozen (~1.54e9 on Qwen2.5-1.5B)
 
     @property
     def text_config(self) -> Any:
@@ -190,15 +191,18 @@ def backbone_fingerprint(model: Any, *, samples_per_tensor: int = 8) -> str:
     return digest.hexdigest()
 
 
-def freeze_backbone(model: Any) -> int:
-    """Set ``requires_grad=False`` on every parameter; return how many were frozen."""
-    count = 0
+def freeze_backbone(model: Any) -> tuple[int, int]:
+    """Set ``requires_grad=False`` on every parameter; return how many parameter *tensors* and how
+    many scalar *weights* were frozen.  (A tensor count is not a size: dividing a LoRA branch's
+    weights by it priced each branch at ~10^4 backbone steps in Study 2's projection.)"""
+    tensors, weights = 0, 0
     for param in model.parameters():
         if param.requires_grad:
             param.requires_grad_(False)
-        count += 1
+        tensors += 1
+        weights += param.numel()
     model.eval()
-    return count
+    return tensors, weights
 
 
 def adapter_parameter_names(model: Any) -> set[str]:
@@ -524,12 +528,12 @@ def _load(cfg: ResolvedConfig) -> LoadedBackbone:
     configure_chat_template(tokenizer, spec.template_kwargs(), spec.thinking_markers, spec.system_prompt)
     configure_target_end(tokenizer, spec.target_end_token, stop_token_ids(tokenizer, model))
 
-    frozen = freeze_backbone(model)
+    tensors, weights = freeze_backbone(model)
     assert_backbone_frozen(model, allow=set())  # nothing may be trainable yet
     fingerprint = backbone_fingerprint(model)
     log.info(
-        "backbone ready: %s params frozen, fingerprint=%s, device=%s",
-        frozen, fingerprint[:12], cfg.device,
+        "backbone ready: %s weights in %s tensors frozen, fingerprint=%s, device=%s",
+        f"{weights:,}", tensors, fingerprint[:12], cfg.device,
     )
     return LoadedBackbone(
         model=model,
@@ -538,7 +542,8 @@ def _load(cfg: ResolvedConfig) -> LoadedBackbone:
         run_mode=cfg.run_mode,
         device=cfg.device,
         fingerprint=fingerprint,
-        frozen_parameter_count=frozen,
+        frozen_tensor_count=tensors,
+        frozen_weight_count=weights,
     )
 
 

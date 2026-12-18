@@ -738,7 +738,7 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
     from amaun.continual.sequential_stream import stream_forgetting, stream_scale
     forgetting = {t: stream_forgetting(study, name, t, state["arrival"][t], final[t]) for t in order}
     branch_bytes = sum(b.storage_bytes() for b in branches)
-    router_bytes = sum(p.numel() * 4 for p in router.parameters()) if router is not None else 0
+    router_bytes = sum(p.numel() * p.element_size() for p in router.parameters()) if router is not None else 0
     # InfLoRA must keep its GPM bases to learn the next task: part of what the method stores (review 5).
     basis_bytes = sum(b.numel() * b.element_size() for b in bases.values())
     return {

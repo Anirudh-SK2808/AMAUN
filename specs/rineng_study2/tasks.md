@@ -241,4 +241,20 @@
   54 629 instead of 0.012 on Qwen). Fixed: the ratio uses the backbone's linear-layer weights
   (embeddings and vision / audio towers excluded). *Test:*
   `tests/test_code_review_fixes.py::test_study2_workload_prices_every_item_on_its_path`.
+  Attempt 3 (18:33-19:58, `0f700ef`, shares 0.36 / 0.55): all five passed every check and fit the
+  cap: Gemma 128.3 h, Ministral 118.5 h, Qwen s1234 100.6 h, s2345 65.9 h, s3456 57.6 h (provisional:
+  the quality probe was timed at batch 16, below). A units-and-paths review of `0f700ef` (pasted,
+  2026-12-18), each point checked in the code: the validation loss (`_validation_loss`, P0-P3) built
+  full logits at batch 16 (Gemma 4's 262k vocabulary beside the vLLM server; it survived Phase 0
+  on GPU0) and now follows `training.output_loss_chunk`; `quality_example` reused Study 1's
+  `probe_quality` on one batch of 16 while the runs probe pairs, so it was underpriced, and is now
+  timed on pairs over the runner's per-call count; timed blocks sync the GPU; Phase 2 prices one
+  fusion set-up per fusion (zero-step variants included); SAPT's final TEST is priced through every
+  branch; the ratio's tower filter names `projector` / `multimodal` and counts logical weights; the
+  backbone reports `frozen_tensor_count` and `frozen_weight_count` (check_backbone's
+  `frozen_parameters` said 338 on Qwen); SAPT's router bytes use the element size. Unchanged:
+  `memory_limit_gb` is decimal GB (69.85 GiB, conservative). *Test:*
+  `tests/test_review_units_2026_12_18.py` (chunked loss = full logits on the three dummy
+  architectures; Study 1 / Study 2 chunk; the real `Study2._timing_probe` probes pairs; frozen
+  counts), `tests/test_code_review_fixes.py` (towers, SAPT final TEST, Phase 2 set-ups).
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).

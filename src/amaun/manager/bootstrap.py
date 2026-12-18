@@ -29,6 +29,7 @@ from amaun.adapters.delta import AdapterDelta
 from amaun.adapters.lora import load_delta_into
 from amaun.adapters.repository import AdapterRepository
 from amaun.config import ResolvedConfig
+from amaun.training.output_loss import lm_loss
 from amaun.data.preprocess import IGNORE_INDEX, collate, masked_cross_entropy
 from amaun.data.registry import TaskSpec
 from amaun.data.splits import SplitName, TaskSplits, manager_guard, trainer_guard, utility_guard
@@ -97,8 +98,14 @@ class BootstrapResult:
 
 @torch.inference_mode()
 def _validation_loss(model: Any, delta: AdapterDelta, task: TaskSpec, splits: TaskSplits,
-                     tokenizer: Any, device: str, *, max_examples: int, batch_size: int = 4) -> float:
+                     tokenizer: Any, device: str, *, max_examples: int, batch_size: int = 4,
+                     chunk: int | None = None) -> float:
     """Token-level mean masked CE on VALIDATION with ``delta`` installed. Never touches TEST.
+
+    ``chunk`` (``training.output_loss_chunk``, Study 2) computes each batch's loss with the output
+    layer in chunks of answer positions (:func:`amaun.training.output_loss.lm_loss`, the same mean up
+    to summation order): at batch 16 on Gemma 4's 262k vocabulary the full logits beside the vLLM
+    server are the spike the training step and ``evaluate_loss`` avoid.  ``None``: full logits.
 
     Batched: the previous form collated all ``max_examples`` into ONE forward pass, so its
     logits tensor grew with the example count (it OOM'd on MPS at 32 examples, which is why
@@ -114,18 +121,24 @@ def _validation_loss(model: Any, delta: AdapterDelta, task: TaskSpec, splits: Ta
     model.eval()
     total, count = 0.0, 0
     for start in range(0, len(examples), max(1, batch_size)):
-        chunk = examples[start : start + max(1, batch_size)]
+        rows = examples[start : start + max(1, batch_size)]
         batch = collate(
-            tokenizer, chunk,
+            tokenizer, rows,
             max_input_tokens=task.max_input_tokens, max_target_tokens=task.max_target_tokens,
             prompt_truncation=task.prompt_truncation,
         ).to(device)
-        logits = model(input_ids=batch.input_ids, attention_mask=batch.attention_mask).logits
         tokens = int((batch.labels[:, 1:] != IGNORE_INDEX).sum())
         if tokens:
-            total += float(masked_cross_entropy(logits, batch.labels)) * tokens
+            if chunk:
+                head = model.get_base_model() if hasattr(model, "get_base_model") else model
+                loss = lm_loss(head, batch, chunk=chunk, call=model)
+            else:
+                logits = model(input_ids=batch.input_ids, attention_mask=batch.attention_mask).logits
+                loss = masked_cross_entropy(logits, batch.labels)
+                del logits
+            total += float(loss) * tokens
             count += tokens
-        del logits, batch
+        del batch
     return total / count if count else float("nan")
 
 

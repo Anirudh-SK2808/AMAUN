@@ -29,7 +29,10 @@ def test_backbone_loads_fully_frozen(backbone):
     ]
     assert trainable == []
     assert_backbone_frozen(backbone.model)
-    assert backbone.frozen_parameter_count > 0
+    # Counted at freeze time; other tests may have injected LoRA into this cached model since.
+    frozen = [p for name, p in backbone.model.named_parameters() if not _is_adapter_parameter(name)]
+    assert backbone.frozen_tensor_count == len(frozen) > 0
+    assert backbone.frozen_weight_count == sum(p.numel() for p in frozen) > backbone.frozen_tensor_count
 
 
 def test_freeze_assertion_fires_on_a_trainable_backbone_param(backbone):

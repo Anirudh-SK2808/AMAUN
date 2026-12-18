@@ -193,8 +193,14 @@ class Study2(FullStudy):
             if item.kind == "probe_candidate":
                 add(item.phase, "probe_task", item.task, item.count if item.phase == "P3" else 1,
                     "temporary adapter's own probes")
-            if item.kind == "fusion_step" and steps:
+            if item.kind == "fusion_step" and steps and item.phase != "P2":
                 add(item.phase, "fusion_setup", item.task, item.count / steps, "one-off set-up per fusion")
+        # Phase 2 runs every grid variant on every ordered pair: one set-up per fusion, zero-step
+        # variants (fusion_step count 0, so no item above) included (review 3.2).
+        by_seed = {a.adapter_id: a.task_id for a in seeds}
+        for variant in self.full.fusion_grid:
+            for new_id, _ in itertools.permutations(self.full.fusion_pair_adapters, 2):
+                add("P2", "fusion_setup", by_seed[new_id], 1, f"one-off set-up ({variant.name})")
         by_id = {a.adapter_id: a.task_id for a in seeds}
         for a, b, c in self.fused_host_triples():
             t_a, t_b, t_c = by_id[a], by_id[b], by_id[c]
@@ -261,8 +267,12 @@ class Study2(FullStudy):
                 for i, t in enumerate(sequence):
                     # Branch i trains through i frozen branches; SAPT also scores through all of them.
                     add("P6", "train_step", t, self._training_steps(t) * (1 + i * ratio), f"{method} branch")
-                    add("P6", "stream_gen_example", t, 2 * self._examples("test", t) * (1 + i * ratio if method == "sapt" else 1),
-                        f"{method} arrival + final TEST")
+                    # SAPT scores through every branch present: i at arrival, all of them at the end.
+                    n_test = self._examples("test", t)
+                    add("P6", "stream_gen_example", t, n_test * (1 + i * ratio if method == "sapt" else 1),
+                        f"{method} arrival TEST")
+                    add("P6", "stream_gen_example", t,
+                        n_test * (1 + (len(sequence) - 1) * ratio if method == "sapt" else 1), f"{method} final TEST")
                     if method == "sapt":
                         add("P6", "gen_example", t, int(settings.get("pseudo_samples_per_task", 0)), "SAPT pseudo-inputs")
         return items
@@ -278,8 +288,8 @@ class Study2(FullStudy):
         from amaun.adapters.lora import iter_lora_modules
         lora = sum(m.lora_A["default"].weight.numel() + m.lora_B["default"].weight.numel()
                    for _, m in iter_lora_modules(self.peft_model))
-        skip = ("lora_", "vision", "audio", "multi_modal")
-        base = sum(m.weight.numel() for name, m in self.peft_model.named_modules()
+        skip = ("lora_", "vision", "audio", "multi_modal", "multimodal", "projector")
+        base = sum(m.in_features * m.out_features for name, m in self.peft_model.named_modules()
                    if isinstance(m, torch.nn.Linear) and not any(k in name for k in skip))
         if base <= 0:
             raise PreconditionError("no backbone linear layers to price a LoRA branch against")
@@ -296,9 +306,25 @@ class Study2(FullStudy):
         from amaun.adapters.metadata import AdapterMetadata
         from amaun.data.preprocess import IGNORE_INDEX, encode_prompt, tokenize_example
         from amaun.data.splits import utility_guard
+        import torch
+
+        from amaun.data.preprocess import collate
+        from amaun.features.extractor import probe_quality
         from amaun.manager.bootstrap import _validation_loss
         probe = super()._timing_probe()
         costs = probe["costs"]
+        device = self.backbone.device
+
+        def sync() -> None:
+            # Timed blocks start and end with the GPU idle, as _timed_generate's do (review 2.3).
+            if str(device).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.synchronize()
+
+        features_cfg = self.cfg.section("features")
+        ece_bins = int(features_cfg.get("performance", {}).get("ece_bins", 10))
+        # As many examples as runner._build_contexts probes per call (max of the two feature counts).
+        quality_n = max(int(features_cfg.get("semantic", {}).get("hidden_probe_examples", 8)),
+                        int(features_cfg.get("performance", {}).get("max_eval_examples", 8)))
         factor = float(self.full.projection.get("generation_length_factor", 1.25))
         probe_tokens = int(self.full.projection.get("probe_decode_tokens", 16))
         batch_size = int(self.cfg.get("training.batch_size"))
@@ -309,12 +335,25 @@ class Study2(FullStudy):
         for task_id, task in self.tasks.items():
             c = costs[task_id]
             val = list(utility_guard(self.splits[task_id]).get(SplitName.VALIDATION))
-            quality = c["loss_example"]
-            c["quality_example"] = quality
+            quality = c["loss_example"]       # Study 1's probe: probe_quality on one training batch
+            # The quality probe as the runs call it (review 1.2): probe_quality over pairs of examples
+            # (runner._probe_batches, support_probe_batches), not one batch of training.batch_size, which
+            # is cheaper per example and, on Gemma 4, a [16, T, 262k] logit spike.
+            pairs = [collate(self.backbone.tokenizer, val[i : i + 2], max_input_tokens=task.max_input_tokens,
+                             max_target_tokens=task.max_target_tokens, prompt_truncation=task.prompt_truncation)
+                     for i in range(0, min(quality_n, len(val)), 2)]
+            zero_delta_(self.peft_model)
+            sync()
+            start = time.perf_counter()
+            probe_quality(self.peft_model, None, pairs, device, ece_bins=ece_bins)
+            sync()
+            c["quality_example"] = (time.perf_counter() - start) / max(1, min(quality_n, len(val)))
             n_loss = min(batch_size, len(val))
+            sync()
             start = time.perf_counter()
             _validation_loss(self.peft_model, fresh, task, self.splits[task_id], self.backbone.tokenizer,
-                             self.backbone.device, max_examples=n_loss, batch_size=batch_size)
+                             device, max_examples=n_loss, batch_size=batch_size, chunk=self._output_loss_chunk())
+            sync()
             c["loss_example"] = loss = (time.perf_counter() - start) / max(1, n_loss)
             c["gen_example_hf"] = loss + max(0.0, c["gen_example"] - quality)
             prompts = [encode_prompt(self.backbone.tokenizer, e.prompt, max_input_tokens=task.max_input_tokens,
@@ -350,8 +389,10 @@ class Study2(FullStudy):
             self.runner.ensure_representation(task_id)
             timings = []
             for count in (1, 2):
+                sync()
                 start = time.perf_counter()
                 contexts = self.runner._build_contexts(task_id, 0, fresh, candidates=candidates[:count])
+                sync()
                 timings.append(time.perf_counter() - start)
                 del contexts
             c["probe_candidate"] = max(0.0, timings[1] - timings[0])
@@ -361,7 +402,8 @@ class Study2(FullStudy):
         cleanup(self.backbone.device)
         probe["engines"] = engines
         probe["note"] = ("probe costs on this host, each on its own path (code_review.md section 1): loss_example "
-                         "= validation loss, quality_example = quality probe, gen_example = the scoring engine, "
+                         "= validation loss (chunked output loss), quality_example = quality probe on pairs of "
+                         "examples as the runs call it, gen_example = the scoring engine, "
                          "stream_gen_example = HF at the stream batch, probe_task/probe_candidate = feature extraction")
         return probe
 

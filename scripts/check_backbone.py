@@ -113,7 +113,8 @@ def main() -> int:
                          "num_kv_shared_layers": getattr(text, "num_kv_shared_layers", None),
                          "layer_types": Counter(getattr(text, "layer_types", None) or []),
                          "vocab_size": getattr(text, "vocab_size", None)}
-    report["frozen_parameters"] = backbone.frozen_parameter_count
+    report["frozen_tensors"] = backbone.frozen_tensor_count
+    report["frozen_weights"] = backbone.frozen_weight_count
     report["fingerprint"] = backbone.fingerprint
 
     # LoRA scope (FR-B6): every adapted module lies under the scope; per-layer module counts.

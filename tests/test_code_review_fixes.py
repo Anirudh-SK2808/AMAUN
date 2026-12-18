@@ -398,9 +398,10 @@ def _build_study2():
     study.peft_model = torch.nn.ModuleDict({
         "embed": torch.nn.Embedding(1000, 64),
         "layers": torch.nn.ModuleList([torch.nn.Linear(64, 64) for _ in range(4)]),
-        "vision_tower": torch.nn.Linear(64, 64)})
+        "vision_tower": torch.nn.Linear(64, 64), "multi_modal_projector": torch.nn.Linear(64, 64),
+        "multimodal_projector": torch.nn.Linear(64, 64), "audio_tower": torch.nn.Linear(64, 64)})
     study.runner = SimpleNamespace(train_cfg=train_cfg)
-    study.backbone = SimpleNamespace(frozen_parameter_count=7)          # tensors, not weights: unused
+    study.backbone = SimpleNamespace(frozen_tensor_count=7)             # a tensor count: never a size
     import amaun.adapters.lora as lora_module
     return study, cfg, layer, lora_module
 
@@ -428,6 +429,16 @@ def test_study2_workload_prices_every_item_on_its_path(monkeypatch):
     first = olora[:per_order]                     # one order's stream: branch i trains through i branches
     assert first == sorted(first) and first[-1] > first[0]
     assert first[-1] == 1 + (per_order - 1) * 32 / (4 * 64 * 64) < 1.1
+    # SAPT scores arrival TEST through i branches and final TEST through all of them (review 3.1).
+    ratio = study._branch_compute_ratio()
+    sapt_final = [i for i in p6 if i.note == "sapt final TEST"]
+    if sapt_final:
+        assert all(i.count == study._examples("test", i.task) * (1 + (per_order - 1) * ratio)
+                   for i in sapt_final[:per_order])
+    # Phase 2: one set-up per fusion, the zero-step variants' included (review 3.2).
+    n_pairs = len(study.full.fusion_pair_adapters) * (len(study.full.fusion_pair_adapters) - 1)
+    assert sum(i.count for i in items if i.phase == "P2" and i.kind == "fusion_setup") == \
+        len(study.full.fusion_grid) * n_pairs
 
 
 def test_study1_workload_uses_only_kinds_its_probe_prices():

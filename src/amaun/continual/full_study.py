@@ -457,7 +457,7 @@ class FullStudy(DecisionStudy):
             cache[key] = _validation_loss(
                 self.peft_model, delta, task, self.splits[task_id], self.backbone.tokenizer,
                 self.backbone.device, max_examples=self.study.supervision_loss_examples,
-                batch_size=int(self.cfg.get("training.batch_size")))
+                batch_size=int(self.cfg.get("training.batch_size")), chunk=self._output_loss_chunk())
         return cache[key]
 
     def _retention(self, old: AdapterEntry, kd: KDConfig, *, per_task: int | None = None,
@@ -630,6 +630,8 @@ class FullStudy(DecisionStudy):
             val = list(utility_guard(self.splits[task_id]).get(SplitName.VALIDATION))
             batch = val[: self.runner.train_cfg.batch_size]
             zero_delta_(self.peft_model)
+            if str(self.backbone.device).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.synchronize()        # time only this block's GPU work (review 2.3)
             start = time.perf_counter()
             probe_quality(self.peft_model, None, [collate(self.backbone.tokenizer, batch,
                                                           max_input_tokens=task.max_input_tokens,

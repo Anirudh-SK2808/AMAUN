@@ -101,7 +101,7 @@ def main() -> int:
         )
         try:
             loaded = load_backbone(offline_cfg)
-            verified_offline_load = bool(loaded.frozen_parameter_count > 0)
+            verified_offline_load = bool(loaded.frozen_tensor_count > 0)
         except Exception as exc:  # recorded, never masked
             offline_error = f"{type(exc).__name__}: {exc}"
         finally:

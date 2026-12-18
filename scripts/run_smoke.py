@@ -63,7 +63,8 @@ def step_backbone(state):
     state["fingerprint"] = backbone_fingerprint(backbone.model)
     trainable = sum(p.numel() for p in backbone.model.parameters() if p.requires_grad)
     assert trainable == 0, f"{trainable} trainable backbone parameters"
-    return f"{backbone.frozen_parameter_count} tensors frozen, fp={state['fingerprint'][:10]}"
+    return (f"{backbone.frozen_weight_count:,} weights in {backbone.frozen_tensor_count} tensors frozen, "
+            f"fp={state['fingerprint'][:10]}")
 
 
 @check("4. LoRA injection")
