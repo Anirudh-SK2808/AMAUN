@@ -1,13 +1,19 @@
-"""scripts/launch_study2.py: queue order, restart safety (skip done, resume unfinished, never a second copy)."""
+"""scripts/launch_study2.py: queue order, restart safety (skip done, resume unfinished, never a second copy),
+and each job's own vLLM scoring server (started, checked, handed to the run, stopped; never orphaned)."""
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import json
 import os
 import subprocess
 import sys
+import textwrap
+import time
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("launch_study2", ROOT / "scripts" / "launch_study2.py")
@@ -64,7 +70,7 @@ def test_dry_run_prints_the_plan(tmp_path: Path):
     done = subprocess.run([sys.executable, str(ROOT / "scripts" / "launch_study2.py"), "--gpus", "0", "1",
                            "--results-root", str(tmp_path), "--dry-run"], capture_output=True, text=True, cwd=ROOT)
     assert done.returncode == 0, done.stderr
-    lines = done.stdout.strip().splitlines()
+    lines = [line for line in done.stdout.strip().splitlines() if "vLLM server for" not in line]
     # D-034: Ministral and Gemma on seed 1234; Qwen on three seeds, its federated phase on seed 1234 only
     assert [line.split()[0] for line in lines] == [
         "ministral-3-8b-instruct-s1234-study", "gemma-4-e4b-it-s1234-study", "qwen2.5-1.5b-instruct-s1234-study",
@@ -81,3 +87,175 @@ def test_plan_keeps_registered_seeds_only(tmp_path: Path):
     assert sum(1 for chain in names if chain[0].startswith("ministral")) == 3        # not in the map: not limited
     assert ["qwen2.5-1.5b-instruct-s1234-study"] in names
     assert ["qwen2.5-1.5b-instruct-s2345-study", "qwen2.5-1.5b-instruct-s2345-federated"] in names
+
+
+# --------------------------------------------------------------------------------------
+# Scoring servers (C6): a stand-in for `vllm serve` that answers /v1/models with a root
+# --------------------------------------------------------------------------------------
+
+FAKE_SERVER = textwrap.dedent("""
+    import http.server, json, sys, time
+    root, port, delay, code = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
+    time.sleep(delay)
+    if code:
+        sys.exit(code)
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"data": [{"id": "base", "root": root}]}).encode()
+            self.send_response(200); self.end_headers(); self.wfile.write(body)
+        def log_message(self, *a):
+            pass
+    http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+""")
+
+
+@pytest.fixture
+def fake_server(tmp_path, monkeypatch):
+    """Point the launcher at the stand-in; ``settings`` sets what it serves, its delay and exit code."""
+    script = tmp_path / "fake_vllm_server.py"            # "vllm" in the command line, as the real one
+    script.write_text(FAKE_SERVER)
+    settings = {"root": None, "delay": 0.0, "code": 0}
+
+    def command(spec, port):
+        return [sys.executable, str(script), settings["root"] or str(spec.model_path), str(port),
+                str(settings["delay"]), str(settings["code"])]
+
+    monkeypatch.setattr(launch, "server_command", command)
+    return settings
+
+
+def _spec(tmp_path: Path):
+    snapshot = tmp_path / "models" / "models--google--gemma-4-E4B-it" / "snapshots" / "abc123"
+    snapshot.mkdir(parents=True)
+    return launch.ServerSpec(snapshot, "abc123", 0.35)
+
+
+def _gone(pid: int, wait: float = 10.0) -> bool:
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if not launch._is_server(pid):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def test_free_port_skips_a_port_in_use():
+    import socket
+    first = launch.VLLM_BASE_PORT + launch.VLLM_PORTS_PER_SLOT * 41
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", first))
+        held.listen()
+        assert launch.free_port(41) == first + 1
+
+
+def test_server_serves_its_snapshot_then_stops(tmp_path, fake_server):
+    spec = _spec(tmp_path)
+    job = launch.plan(tmp_path, "actual", "study2")[3][0]
+    launch.lock_path(job).parent.mkdir(parents=True)
+    process, url = launch.start_server(job, "0", 42, spec, tmp_path, timeout=30, poll=0.2)
+    try:
+        assert url == f"http://127.0.0.1:{launch.VLLM_BASE_PORT + 420}"
+        assert launch.served_root(url) == str(spec.model_path)
+        assert json.loads(launch.lock_path(job).read_text())["server_pid"] == process.pid
+    finally:
+        launch.stop_server(process.pid, grace=5)
+    assert _gone(process.pid)
+
+
+def test_a_server_serving_another_model_or_dying_is_refused(tmp_path, fake_server):
+    spec = _spec(tmp_path)
+    job = launch.plan(tmp_path, "actual", "study2")[3][0]
+    launch.lock_path(job).parent.mkdir(parents=True)
+    fake_server["root"] = str(tmp_path / "models--Qwen--Qwen2.5-1.5B-Instruct" / "snapshots" / "abc123")
+    with pytest.raises(launch.LaunchError, match="serves"):
+        launch.start_server(job, "0", 43, spec, tmp_path, timeout=30, poll=0.2)
+    fake_server.update(root=None, code=3)
+    with pytest.raises(launch.LaunchError, match="exited with 3"):
+        launch.start_server(job, "0", 43, spec, tmp_path, timeout=30, poll=0.2)
+    with pytest.raises(launch.LaunchError, match="missing"):
+        launch.start_server(job, "0", 43, launch.ServerSpec(tmp_path / "none", "x", 0.35), tmp_path, timeout=30)
+
+
+def test_watchdog_stops_the_server_once_the_lock_no_longer_stands_for_it(tmp_path, fake_server):
+    spec = _spec(tmp_path)
+    lock = tmp_path / "job.lock"
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    for case in ("owner gone", "taken over", "lock gone"):
+        server = subprocess.Popen(launch.server_command(spec, launch.free_port(44)), start_new_session=True)
+        try:
+            lock.write_text(json.dumps({"pid": os.getpid(), "server_pid": server.pid}))   # stands for it
+            watcher = subprocess.Popen([sys.executable, str(ROOT / "scripts" / "launch_study2.py"),
+                                        "--watch-server", str(lock), str(server.pid)])
+            time.sleep(1.5)
+            assert watcher.poll() is None and launch._is_server(server.pid), case
+            watcher.kill()
+            watcher.wait()
+            if case == "owner gone":
+                lock.write_text(json.dumps({"pid": dead.pid, "server_pid": server.pid}))
+            elif case == "taken over":
+                lock.write_text(json.dumps({"pid": os.getpid(), "server_pid": server.pid + 1}))
+            else:
+                lock.unlink()
+            launch.watch_server(lock, server.pid, poll=0.1)
+            server.wait(timeout=10)
+        finally:
+            launch.stop_server(server.pid, grace=2)
+
+
+FAKE_RUN = textwrap.dedent("""
+    import json, os, sys, pathlib
+    out, run_dir, lock = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+    held = json.loads(lock.read_text())
+    pathlib.Path(out).write_text(json.dumps({"url": os.environ.get("AMAUN_VLLM_URL"),
+                                             "gpu": os.environ.get("CUDA_VISIBLE_DEVICES"), "lock": held}))
+    ds = run_dir / "decision_study"
+    ds.mkdir(parents=True, exist_ok=True)
+    (ds / "summary.json").write_text(json.dumps({"P7": {}, "failures": []}))
+""")
+
+
+def test_run_chain_hands_the_job_its_server_and_stops_it_after(tmp_path, fake_server, monkeypatch):
+    spec = _spec(tmp_path)
+    job = launch.plan(tmp_path, "actual", "study2")[3][0]
+    run, out = tmp_path / "fake_run.py", tmp_path / "seen.json"
+    run.write_text(FAKE_RUN)
+
+    def command(job, **_):
+        return [sys.executable, str(run), str(out), str(job.run_dir), str(launch.lock_path(job))]
+
+    monkeypatch.setattr(launch, "command", command)
+    args = argparse.Namespace(config="c.yaml", run_mode="actual", results_root=tmp_path, python=sys.executable,
+                              vllm_start_timeout=30)
+    failures: list[str] = []
+    launch.run_chain([job], "7", args, failures, slot=45, servers={job.backbone: spec})
+    seen = json.loads(out.read_text())
+    assert failures == []
+    assert seen["url"] == f"http://127.0.0.1:{launch.VLLM_BASE_PORT + 450}" and seen["gpu"] == "7"
+    assert seen["lock"]["server_url"] == seen["url"] and seen["lock"]["pid"] != os.getpid()
+    assert _gone(seen["lock"]["server_pid"]) and not launch.lock_path(job).exists()
+    # Without servers (backend hf) nothing is started and the run gets no address.
+    (job.run_dir / "decision_study" / "summary.json").unlink()
+    launch.run_chain([job], "7", args, [], slot=45, servers=None)
+    assert json.loads(out.read_text())["url"] is None
+
+
+def test_a_server_that_does_not_start_fails_the_job_and_stops_the_chain(tmp_path, fake_server, monkeypatch):
+    spec = _spec(tmp_path)
+    study, federated = launch.plan(tmp_path, "actual", "study2")[6]
+    monkeypatch.setattr(launch, "command", lambda job, **_: pytest.fail("no job may start without its server"))
+    fake_server["code"] = 1
+    args = argparse.Namespace(config="c.yaml", run_mode="actual", results_root=tmp_path, python=sys.executable,
+                              vllm_start_timeout=30)
+    failures: list[str] = []
+    launch.run_chain([study, federated], "0", args, failures, slot=46, servers={study.backbone: spec})
+    assert len(failures) == 1 and "vLLM server" in failures[0] and not launch.lock_path(study).exists()
+
+
+def test_dry_run_lists_each_backbones_server_when_vllm_scores(tmp_path):
+    done = subprocess.run([sys.executable, str(ROOT / "scripts" / "launch_study2.py"), "--gpus", "0", "1",
+                           "--results-root", str(tmp_path), "--dry-run"], capture_output=True, text=True, cwd=ROOT)
+    assert done.returncode == 0, done.stderr
+    servers = [line for line in done.stdout.splitlines() if "vLLM server for" in line]
+    assert [line.split()[3].rstrip(":") for line in servers] == list(launch.BACKBONES)
+    assert all("/snapshots/" in line and " 8100 0.35" in line for line in servers)

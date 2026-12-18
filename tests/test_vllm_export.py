@@ -14,8 +14,9 @@ from amaun.adapters.lora import LoRASpec, ensure_lora, iter_lora_modules, load_d
 from amaun.config import load_config, resolve
 from amaun.data.splits import SplitName
 from amaun.evaluation.evaluator import EvaluationResult
-from amaun.evaluation.vllm_backend import (NoiseRule, VLLMClient, VLLMConfig, discordant, export_peft,
-                                           noise_referenced_failures, sign_test_p)
+from amaun.evaluation.vllm_backend import (SERVER_URL_ENV, NoiseRule, VLLMClient, VLLMConfig, discordant, export_peft,
+                                           noise_referenced_failures, scoring_server_config, serves_backbone,
+                                           sign_test_p)
 from amaun.models.backbone import _load
 from amaun.models.generation import eos_kwarg, stop_token_ids
 
@@ -121,6 +122,35 @@ def test_client_sends_the_server_an_absolute_adapter_path(tmp_path, monkeypatch)
     assert Path(payload["lora_path"]).is_absolute() and Path(payload["lora_path"]).is_dir()
 
 
+def test_an_evicted_adapters_export_is_deleted(tmp_path):
+    client = VLLMClient(VLLMConfig(base_url="http://x", served_model="base", adapter_dir=str(tmp_path), max_loaded=1),
+                        target_modules=["q_proj"], base_model="m")
+    sent = []
+    client._post = lambda path, payload: sent.append((path, payload))
+    key = "model.layers.0.self_attn.q_proj"
+    first, second = (AdapterDelta(layers={key: LayerDelta(A=v * torch.ones(2, 4), B=torch.ones(3, 2), scaling=1.0)},
+                                  adapter_id=f"d{v}") for v in (1.0, 2.0))
+    first_dir = Path(client.loaded.get(client.adapter_name(first)) or "")
+    assert first_dir.is_dir()
+    client.adapter_name(second)
+    assert ("/v1/unload_lora_adapter", {"lora_name": first_dir.name}) in sent
+    assert not first_dir.exists() and len(list(tmp_path.iterdir())) == 1
+
+
+def test_the_launchers_server_address_replaces_the_configs_and_the_backbone_is_checked(monkeypatch):
+    section = {"base_url": "http://127.0.0.1:8100", "served_model": "base", "adapter_dir": "a"}
+    monkeypatch.delenv(SERVER_URL_ENV, raising=False)
+    assert scoring_server_config(section).base_url == "http://127.0.0.1:8100"
+    monkeypatch.setenv(SERVER_URL_ENV, "http://127.0.0.1:8113/")
+    assert scoring_server_config(section).base_url == "http://127.0.0.1:8113"
+    gemma = "/root/AMAUN/data/models/models--google--gemma-4-E4B-it/snapshots/4ecc2ba6"
+    assert serves_backbone(gemma, model_id="google/gemma-4-E4B-it", revision="4ecc2ba6")
+    assert not serves_backbone(gemma, model_id="Qwen/Qwen2.5-1.5B-Instruct", revision="4ecc2ba6")
+    assert not serves_backbone(gemma, model_id="google/gemma-4-E4B-it", revision="0000000")
+    assert serves_backbone("google/gemma-4-E4B-it", model_id="google/gemma-4-E4B-it", revision="4ecc2ba6")
+    assert not serves_backbone(None, model_id="google/gemma-4-E4B-it", revision="4ecc2ba6")
+
+
 # --------------------------------------------------------------------------------------
 # D-032: the noise-referenced pass rule
 # --------------------------------------------------------------------------------------
@@ -184,6 +214,9 @@ def test_noise_rule_reads_the_registered_config():
     assert section["n_for"] == {"gsm8k": 300}
     assert cfg["evaluation"]["stream_test_backend"] == "hf"
     assert cfg["evaluation"]["stream_test_batch_size"] == 32
+    # vLLM adopted for the registered runs (all three backbones pass); dummy backbones have no server
+    assert resolve(cfg, run_mode="actual", device="cpu").get("evaluation.backend") == "vllm"
+    assert resolve(cfg, run_mode="dummy", device="cpu").get("evaluation.backend") == "hf"
 
 
 # --------------------------------------------------------------------------------------

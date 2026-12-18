@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
 import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -93,6 +95,30 @@ class VLLMConfig:
                    request_batch=int(section.get("request_batch", 256)))
 
 
+#: Set by ``scripts/launch_study2.py`` to the server it started for the run (one per GPU slot, the
+#: run's backbone).  Not part of the config, so the config hash -- and ``--resume`` -- do not depend
+#: on which port a run was given.
+SERVER_URL_ENV = "AMAUN_VLLM_URL"
+
+
+def scoring_server_config(section: Mapping[str, Any]) -> VLLMConfig:
+    """``evaluation.vllm`` with the launcher's server address (``AMAUN_VLLM_URL``) if it set one."""
+    config = VLLMConfig.from_config(section)
+    url = os.environ.get(SERVER_URL_ENV, "").strip()
+    return replace(config, base_url=url.rstrip("/")) if url else config
+
+
+def serves_backbone(root: str | None, *, model_id: str, revision: str | None) -> bool:
+    """Whether a server's model ``root`` (``/v1/models``) is this backbone: its pinned snapshot
+    directory (``.../snapshots/<revision>``, as the launcher starts it), or the bare model id."""
+    if not root:
+        return False
+    root = root.rstrip("/")
+    if revision and Path(root).name == revision:
+        return f"models--{model_id.replace('/', '--')}" in root
+    return root == model_id
+
+
 class VLLMClient:
     """Talks to ``vllm serve --enable-lora`` with ``VLLM_ALLOW_RUNTIME_LORA_UPDATING=True``."""
 
@@ -119,6 +145,12 @@ class VLLMClient:
         except Exception:
             return False
 
+    def served_root(self) -> str | None:
+        """The model path or id the server serves as ``served_model`` (None if it serves none)."""
+        with urllib.request.urlopen(self.config.base_url + "/v1/models", timeout=10) as response:
+            models = json.loads(response.read().decode()).get("data") or []
+        return next((m.get("root") for m in models if m.get("id") == self.config.served_model), None)
+
     def adapter_name(self, delta: AdapterDelta | None) -> str:
         """The served name for ``delta`` (None = the backbone), loading it if needed (LRU)."""
         if delta is None:
@@ -128,8 +160,11 @@ class VLLMClient:
             self.loaded.move_to_end(name)
             return name
         while len(self.loaded) >= self.config.max_loaded:
-            old, _ = self.loaded.popitem(last=False)
+            old, old_path = self.loaded.popitem(last=False)
             self._post("/v1/unload_lora_adapter", {"lora_name": old})
+            # The server read the files when it loaded them; a run scores hundreds of adapters
+            # (130-270 MB each on the 8B backbones), so the export goes with its last use.
+            shutil.rmtree(old_path, ignore_errors=True)
         # Absolute: the server resolves ``lora_path`` against its own working directory, not ours.
         path = export_peft(delta, Path(self.config.adapter_dir).resolve() / name, target_modules=self.target_modules,
                            base_model=self.base_model)

@@ -293,13 +293,18 @@ class FullStudy(DecisionStudy):
             self.stream_evaluator = copy.copy(self.final_evaluator)        # shares the scorers
             self.stream_evaluator.generation = replace(registered, batch_size=stream_batch)
         if str(cfg.get("evaluation.backend", "hf")) == "vllm":
-            from amaun.evaluation.vllm_backend import VLLMClient, VLLMConfig, VLLMEvaluator
+            from amaun.evaluation.vllm_backend import VLLMClient, VLLMEvaluator, scoring_server_config, serves_backbone
 
-            client = VLLMClient(VLLMConfig.from_config(cfg.get("evaluation.vllm")),
+            client = VLLMClient(scoring_server_config(cfg.get("evaluation.vllm")),
                                 target_modules=self.runner.lora_spec.target_modules,
                                 base_model=str(cfg.backbone.model_id))
             if not client.health():
                 raise PreconditionError(f"evaluation.backend=vllm but no healthy server at {client.config.base_url}")
+            root = client.served_root()
+            if not serves_backbone(root, model_id=str(cfg.backbone.model_id), revision=cfg.backbone.revision):
+                raise PreconditionError(f"the vLLM server at {client.config.base_url} serves {root!r}, not "
+                                        f"{cfg.backbone.model_id}@{cfg.backbone.revision}")
+            log.info("vLLM scoring server %s serving %s", client.config.base_url, root)
             generation = self.final_evaluator.generation
             if generation.do_sample or generation.num_beams != 1:
                 raise PreconditionError("the vLLM scoring path is greedy only (do_sample false, num_beams 1)")

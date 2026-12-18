@@ -80,9 +80,24 @@
   `NoiseRule` refuses a config that still sets `identical_margin`. Reports:
   `results/vllm_validation/{gemma-4-e4b,ministral-3-8b}_rule_amended_testvm_2026-12-18.json`
   (local, gitignored). *Test:* `tests/test_vllm_export.py::test_identical_text_is_reported_not_judged`.
-- [ ] `evaluation.backend: vllm` for the registered runs: needs the launcher to start one vLLM server
-  per GPU slot for the running job's backbone (its own port, share 0.35) and point the run at it;
-  `scripts/launch_study2.py` starts none today, and the config has one `base_url`.
+- [x] `evaluation.backend: vllm` for the registered runs (2026-12-18; dummy runs stay on `hf`).
+  `scripts/launch_study2.py` starts each job's server before the job: the job's backbone from its
+  pinned snapshot (`model.cache_dir`), on the slot's GPU, on the slot's own ports (slot i: 8100 + 10 i
+  to + 9), share `--vllm-share` 0.35; the job starts once `/v1/models` serves exactly that snapshot,
+  gets the address in `AMAUN_VLLM_URL` (outside the config, so `--resume`'s config hash is unchanged),
+  and the server is stopped when the job ends. A watchdog follows the job's lock and stops the server
+  if the lock stops standing for it (launcher died, job taken over by a later launcher, job over), so
+  a killed launcher leaves no server holding a card. The run refuses a server that does not serve
+  its backbone (`serves_backbone`). Exported adapters are deleted when evicted from the server (a
+  run scores hundreds, 130–270 MB each on the 8B backbones). *Test:* `tests/test_launch_study2.py`
+  (server start, wrong model, early exit, missing snapshot, watchdog cases, handed to the run and
+  stopped, failed server stops the chain, dry run lists the servers), `tests/test_vllm_export.py`
+  (address override, backbone check, eviction deletes the export, actual vllm / dummy hf).
+  Test VM H100 (2026-12-18, real `vllm_server.sh` and Qwen2.5-1.5B snapshot, the launcher's
+  `run_chain` with a stand-in job): server served in 55 s on slot 3's port, the job read its
+  address, confirmed the backbone and generated through it, the server stopped with the job; with
+  the launcher killed mid-job the server stayed up for the job and the watchdog stopped it when the
+  job ended. Nothing left running.
 - [x] One engine per comparison in the stream (found 2026-12-16): SAPT's routed model has no vLLM
   path, so every Phase 6 TEST score (policies, O-LoRA, InfLoRA, SAPT) stays on HF
   (`evaluation.stream_test_backend: hf`, D-032); the engine is part of `_measure`'s cache key (a
@@ -116,7 +131,8 @@
 - [x] `scripts/launch_study2.py`: the 9 runs + 3 federated phases as one queue over the GPU slots,
   longest first (Ministral, Gemma, Qwen; seed 1234 first), Qwen's federated chained to its study;
   restart-safe (done skipped, unfinished resumed, a live lock never doubled). *Test:*
-  `tests/test_launch_study2.py` (4 tests; local, 2026-12-17).
+  `tests/test_launch_study2.py` (4 tests; local, 2026-12-17). Each job's vLLM scoring server since
+  2026-12-18 (see Scoring path).
 
 ## Reduced design (D-034)
 
@@ -176,7 +192,8 @@
 - [x] Full suite green on the final code: 592 passed (macOS CPU, 2026-12-18, after D-034's chunked
   output loss; 592 on the test VM, CPU, the same day). One dummy Study 2 seed plus its federated phase
   locally with it on, exit 0, no failures. Rerun after any further change. Since: 616 after D-035
-  (macOS and the test VM), 617 after D-032's rule amendment (macOS, 2026-12-18).
+  (macOS and the test VM), 617 after D-032's rule amendment, 626 with the launcher's scoring servers
+  (macOS, 2026-12-18).
 - [x] Real-model peak memory with checkpointing on (test VM GPU, 2026-12-18, one forward + backward
   at batch 16, plain LoRA). `check_backbone.py --batch-size 16 --seq-len 1024` (512 answer tokens,
   an upper bound no task reaches): 20.7 / 55.7 / 35.5 GiB (Qwen / Gemma / Ministral), exit 0. The

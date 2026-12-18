@@ -18,6 +18,15 @@
 
 ``--gpus 0 0 1`` gives GPU 0 two slots (e.g. for the small Qwen runs once the large ones are done).
 Logs: ``<results-root>/<run-mode>/launcher/``.
+
+With ``evaluation.backend: vllm`` each job gets its own scoring server (C6, D-032): before the job,
+``scripts/vllm_server.sh`` starts the job's backbone from its pinned snapshot on the slot's GPU, on
+a port of the slot's own range (slot i: 8100 + 10 i to + 9), with ``--vllm-share`` of the card
+(0.35, D-034; two slots on one GPU need less).  The job starts once ``/v1/models`` serves exactly
+that snapshot, is given the address in ``AMAUN_VLLM_URL`` (not in the config: ``--resume`` keeps
+the config hash), and the server is stopped when the job ends.  A watchdog follows the job's lock:
+if the launcher dies, the server is stopped when the process the lock names (the launcher while the
+server starts, then the run) is gone, so no orphaned server keeps its share of a card.
 """
 
 from __future__ import annotations
@@ -26,10 +35,13 @@ import argparse
 import json
 import os
 import queue
+import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +52,22 @@ sys.path.insert(0, str(ROOT / "src"))
 BACKBONES = ("ministral-3-8b-instruct", "gemma-4-e4b-it", "qwen2.5-1.5b-instruct")
 FEDERATED_BACKBONES = ("qwen2.5-1.5b-instruct",)
 SEEDS = (1234, 2345, 3456)
+#: Slot i's scoring servers listen on VLLM_BASE_PORT + 10 i ... + 9 (a range, so a port still held
+#: by something else does not stop the slot, and two slots never pick the same port).
+VLLM_BASE_PORT = 8100
+VLLM_PORTS_PER_SLOT = 10
+
+
+class LaunchError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class ServerSpec:
+    """What a job's scoring server serves: the backbone's pinned snapshot, at a share of the card."""
+    model_path: Path
+    revision: str
+    share: float
 
 
 @dataclass(frozen=True)
@@ -122,7 +150,155 @@ def _log(message: str) -> None:
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}", flush=True)
 
 
-def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: list[str]) -> None:
+def server_spec(raw: dict, backbone: str, run_mode: str, share: float) -> ServerSpec:
+    """The job's backbone as the study loads it: ``model.cache_dir``'s snapshot of the pinned revision."""
+    from amaun.config import resolve
+
+    cfg = resolve({**raw, "model": {**(raw.get("model") or {}), "backbone": backbone}}, run_mode=run_mode,
+                  device="cpu")
+    model_id, revision = cfg.backbone.model_id, cfg.backbone.revision
+    if not model_id or not revision:
+        raise LaunchError(f"{backbone}: no pinned checkpoint (model id and revision) to serve")
+    cache = Path(cfg.get("model.cache_dir", None) or "data/models")
+    cache = cache if cache.is_absolute() else ROOT / cache
+    return ServerSpec(cache / f"models--{model_id.replace('/', '--')}" / "snapshots" / revision, revision, share)
+
+
+def server_command(spec: ServerSpec, port: int) -> list[str]:
+    return ["bash", str(ROOT / "scripts" / "vllm_server.sh"), str(spec.model_path), spec.revision, str(port),
+            str(spec.share)]
+
+
+def free_port(slot: int, host: str = "127.0.0.1") -> int:
+    """The first port of the slot's range nothing listens on."""
+    first = VLLM_BASE_PORT + VLLM_PORTS_PER_SLOT * slot
+    for port in range(first, first + VLLM_PORTS_PER_SLOT):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind((host, port))
+                return port
+            except OSError:
+                continue
+    raise LaunchError(f"slot {slot}: ports {first}-{first + VLLM_PORTS_PER_SLOT - 1} are all in use")
+
+
+def served_root(url: str) -> str | None:
+    """``/v1/models``'s root for the served name ``base``; None until the server answers."""
+    try:
+        with urllib.request.urlopen(url + "/v1/models", timeout=5) as response:
+            models = json.loads(response.read().decode()).get("data") or []
+    except Exception:
+        return None
+    return next((m.get("root") for m in models if m.get("id") == "base"), None)
+
+
+def _is_server(pid: int) -> bool:
+    """Whether ``pid`` is still a scoring server (not a process that reused a dead server's pid)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False                     # another user's process: never ours
+    proc = Path(f"/proc/{pid}/cmdline")
+    if proc.exists():
+        line = proc.read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    else:
+        line = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return "vllm" in line
+
+
+def stop_server(pid: int, grace: float = 60.0) -> None:
+    """SIGTERM the server's process group (the API server and its engine), SIGKILL after ``grace``."""
+    if not _is_server(pid):
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.time() + grace
+    while time.time() < deadline:
+        try:
+            os.waitpid(pid, os.WNOHANG)      # reap it if it is our child (a zombie still counts as alive)
+        except ChildProcessError:
+            pass
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass                             # macOS: a group whose last member is exiting
+        time.sleep(1)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _lock_vouches(lock: Path, server_pid: int) -> bool:
+    """Whether the job's lock still stands for this server: it exists, names this server, and the
+    process it names (the launcher while the server loads, then the run) is alive."""
+    try:
+        held = json.loads(lock.read_text())
+        pid = int(held["pid"])
+    except FileNotFoundError:
+        return False                     # job over (the launcher stops its server before this)
+    except (ValueError, KeyError, json.JSONDecodeError):
+        return True                      # mid-write: look again
+    if held.get("server_pid") != server_pid:
+        return False                     # a later launcher took the job over with its own server
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def watch_server(lock: Path, server_pid: int, poll: float = 15.0) -> None:
+    """The watchdog's loop: stop the server once the lock no longer stands for it."""
+    while _is_server(server_pid):
+        if not _lock_vouches(lock, server_pid):
+            stop_server(server_pid)
+            return
+        time.sleep(poll)
+
+
+def start_server(job: Job, gpu: str, slot: int, spec: ServerSpec, log_dir: Path, *, timeout: float,
+                 poll: float = 5.0) -> tuple[subprocess.Popen, str]:
+    """Start the job's server and wait until it serves ``spec``'s snapshot; returns it and its URL."""
+    if not spec.model_path.is_dir():
+        raise LaunchError(f"{spec.model_path} is missing: fetch and pin the backbone first (check_backbone.py)")
+    port = free_port(slot)
+    url = f"http://127.0.0.1:{port}"
+    log = open(log_dir / f"{job.name}.vllm.log", "a")
+    process = subprocess.Popen(server_command(spec, port), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                               env={**os.environ, "CUDA_VISIBLE_DEVICES": gpu}, start_new_session=True)
+    log.close()
+    lock = lock_path(job)
+    lock.write_text(json.dumps({"pid": os.getpid(), "gpu": gpu, "started": time.time(),
+                                "server_pid": process.pid, "server_url": url}))
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--watch-server", str(lock), str(process.pid)],
+                     cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if process.poll() is not None:
+            raise LaunchError(f"the vLLM server exited with {process.returncode} before serving")
+        root = served_root(url)
+        if root is not None:
+            if Path(root) != spec.model_path:
+                stop_server(process.pid)
+                raise LaunchError(f"{url} serves {root}, not {spec.model_path}")
+            return process, url
+        time.sleep(poll)
+    stop_server(process.pid)
+    raise LaunchError(f"the vLLM server did not serve within {timeout:.0f} s")
+
+
+def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: list[str], slot: int = 0,
+              servers: dict[str, ServerSpec] | None = None) -> None:
+    """Run a chain on one slot; ``servers`` (backbone -> spec) gives each job a scoring server."""
     for job in chain:
         state = status(job)
         if state == "done":
@@ -131,16 +307,37 @@ def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: li
         if state == "running":
             _log(f"[gpu {gpu}] {job.name}: running under another launcher; chain left to it")
             return
-        cmd = command(job, config=args.config, run_mode=args.run_mode, results_root=args.results_root,
-                      python=args.python)
         logs = args.results_root / args.run_mode / "launcher"
         logs.mkdir(parents=True, exist_ok=True)
-        _log(f"[gpu {gpu}] {job.name}: start ({state}) {' '.join(cmd[1:])}")
-        with open(logs / f"{job.name}.log", "a") as log:
-            process = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-                                       env={**os.environ, "CUDA_VISIBLE_DEVICES": gpu})
-            lock_path(job).write_text(json.dumps({"pid": process.pid, "gpu": gpu, "started": time.time()}))
-            code = process.wait()
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu}
+        server, lock = None, {}
+        if servers is not None:
+            _log(f"[gpu {gpu}] {job.name}: starting its vLLM server")
+            try:
+                server, url = start_server(job, gpu, slot, servers[job.backbone], logs,
+                                           timeout=args.vllm_start_timeout)
+            except LaunchError as exc:
+                lock_path(job).unlink(missing_ok=True)
+                failures.append(f"{job.name} (vLLM server: {exc})")
+                _log(f"[gpu {gpu}] {job.name}: FAILED, vLLM server: {exc}; see "
+                     f"{logs / (job.name + '.vllm.log')}; chain stopped")
+                return
+            env["AMAUN_VLLM_URL"] = url
+            lock = {"server_pid": server.pid, "server_url": url}
+            _log(f"[gpu {gpu}] {job.name}: vLLM server {url} (pid {server.pid})")
+        try:
+            cmd = command(job, config=args.config, run_mode=args.run_mode, results_root=args.results_root,
+                          python=args.python)
+            _log(f"[gpu {gpu}] {job.name}: start ({state}) {' '.join(cmd[1:])}")
+            with open(logs / f"{job.name}.log", "a") as log:
+                process = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, env=env)
+                lock_path(job).write_text(json.dumps({"pid": process.pid, "gpu": gpu, "started": time.time(),
+                                                      **lock}))
+                code = process.wait()
+        finally:
+            if server is not None:
+                stop_server(server.pid)
+                server.wait()
         lock_path(job).unlink(missing_ok=True)
         if code != 0 or status(job) != "done":
             failures.append(f"{job.name} (exit {code}, status {status(job)})")
@@ -153,6 +350,9 @@ def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: li
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["--watch-server"]:          # the watchdog start_server spawns
+        watch_server(Path(sys.argv[2]), int(sys.argv[3]))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--gpus", nargs="+", required=True, help="one slot per entry, e.g. 0 1 (or 0 0 1)")
     parser.add_argument("--config", default="configs/experiments/study2.yaml")
@@ -162,20 +362,31 @@ def main() -> int:
     parser.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS))
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--dry-run", action="store_true", help="print the plan and each job's status, run nothing")
+    parser.add_argument("--vllm-share", type=float, default=0.35,
+                        help="each scoring server's share of its GPU (D-034: 0.35; less for two slots on one GPU)")
+    parser.add_argument("--vllm-start-timeout", type=float, default=1800.0,
+                        help="seconds a scoring server may take to load before its job fails")
     args = parser.parse_args()
     if not args.results_root.is_absolute():
         args.results_root = ROOT / args.results_root
 
     from amaun.config import load_config, resolve
     from amaun.continual.study2 import Study2Config
-    resolved = resolve(load_config(ROOT / args.config, config_root=ROOT / "configs"), run_mode=args.run_mode,
-                       device="cpu")
+    raw = load_config(ROOT / args.config, config_root=ROOT / "configs")
+    resolved = resolve(raw, run_mode=args.run_mode, device="cpu")
     registered = Study2Config.from_config(resolved.section("study2"))
     items = plan(args.results_root, args.run_mode, resolved.experiment_id, backbones=args.backbones,
                  seeds=args.seeds, seeds_by_backbone=registered.seeds_by_backbone,
                  federated_seeds=registered.federated_seeds)
     for chain in items:
         print("  " + "  ->  ".join(f"{job.name} [{status(job)}]" for job in chain))
+    servers = None
+    if str(resolved.get("evaluation.backend", "hf")) == "vllm":
+        servers = {chain[0].backbone: server_spec(raw, chain[0].backbone, args.run_mode, args.vllm_share)
+                   for chain in items}
+        for backbone, spec in servers.items():
+            present = "" if spec.model_path.is_dir() else "  [MISSING: fetch it first]"
+            print(f"  vLLM server for {backbone}: {' '.join(server_command(spec, VLLM_BASE_PORT)[1:])}{present}")
     if args.dry_run:
         return 0
 
@@ -184,15 +395,15 @@ def main() -> int:
         work.put(chain)
     failures: list[str] = []
 
-    def slot(gpu: str) -> None:
+    def slot(gpu: str, index: int) -> None:
         while True:
             try:
                 chain = work.get_nowait()
             except queue.Empty:
                 return
-            run_chain(chain, gpu, args, failures)
+            run_chain(chain, gpu, args, failures, slot=index, servers=servers)
 
-    threads = [threading.Thread(target=slot, args=(gpu,), daemon=False) for gpu in args.gpus]
+    threads = [threading.Thread(target=slot, args=(gpu, index), daemon=False) for index, gpu in enumerate(args.gpus)]
     for i, thread in enumerate(threads):
         thread.start()
         time.sleep(5 if i < len(threads) - 1 else 0)     # stagger the first loads

@@ -62,12 +62,14 @@ training:
   output_loss_chunk: 1024
 
 generation:
-  batch_size: 8                # replaced by the vLLM path once it is validated (C6, D-031)
+  batch_size: 8                # the HF path's batch (validation reference; Phase 6 uses its own below)
 
 evaluation:
-  # C6: `hf` (Hugging Face generate, merged weights) until scripts/validate_vllm_scoring.py passes
-  # on this backbone under the rule below; then `vllm` for every policy alike (registered) ...
-  backend: hf
+  # C6: `vllm` for every policy alike: scripts/validate_vllm_scoring.py passes on all three backbones
+  # under the rule below (2026-12-17/18, D-032).  scripts/launch_study2.py starts each run's server
+  # (its backbone, on its GPU) and passes its address in AMAUN_VLLM_URL; the run checks the server
+  # serves its backbone.  Dummy runs stay on `hf` (run_mode_overrides) ...
+  backend: vllm
   # ... except the sequential stream's TEST scores (Phase 6: every policy and baseline, arrival,
   # re-evaluation and final), which stay on HF: SAPT mixes adapters per input and has no vLLM path,
   # so one engine scores every arm compared with it (D-032).
@@ -251,6 +253,8 @@ run_mode_overrides:
       output_loss_chunk: 4         # several chunks per dummy batch
     generation:
       batch_size: 4
+    evaluation:
+      backend: hf                  # dummy backbones have no vLLM server
     decision_study:
       initial_adapters:
         - {adapter_id: seed-sum,       task: sum,       role: "summarization"}

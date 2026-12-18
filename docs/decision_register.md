@@ -1026,9 +1026,10 @@ by `validate_vllm_scoring.py --resume` from the kept passes, nothing regenerated
 exactly on the score limit at n = 300 (Gemma r32: 4/300 against 1/300 + 0.01; Ministral r16: 6/300
 against 3/300 + 0.01), with no direction (sign test p = 0.34 and 0.24). Sentiment scores 0.0 on every
 row of both: untrained outputs are not the bare label ("Sentiment: **Positive", "The sentiment of
-this"), so the score check says nothing there, and the texts are 99–100 % identical. The condition
-for `evaluation.backend: vllm` is met on all three backbones; the switch waits for the launcher to
-give each run its own server (one per GPU slot, the run's backbone).
+this"), so the score check says nothing there, and the texts are 99–100 % identical. vLLM is
+adopted for all three backbones (`evaluation.backend: vllm`, 2026-12-18; dummy runs stay on HF):
+`scripts/launch_study2.py` gives each run its own server (the run's backbone from its pinned
+snapshot, on the run's GPU, share 0.35) and the run refuses a server that serves another checkpoint.
 
 **One engine per comparison: the stream's TEST scores stay on HF (C6, adopted 2026-12-16).** An
 engine offset cancels between arms only if every arm is scored by the same engine. SAPT mixes its
