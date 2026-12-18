@@ -22,6 +22,7 @@ from typing import Sequence
 
 from amaun.errors import NormalizerLeakageError
 from amaun.features.base import FeatureVector
+from amaun.utils.atomic import atomic_open
 
 # Splits that may legitimately contribute to normalisation statistics.
 _ALLOWED_FIT_SPLITS = {"utility_train", "train", "validation", "support"}
@@ -146,7 +147,7 @@ class FeatureNormalizer:
     def save(self, path: Path | str) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w") as handle:
+        with atomic_open(path) as handle:
             json.dump(
                 {
                     "feature_names": self.feature_names,

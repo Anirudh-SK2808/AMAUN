@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from amaun.utils.atomic import atomic_open
 
 
 class AdapterOrigin(str, enum.Enum):
@@ -71,7 +72,7 @@ class AdapterMetadata:
     def save(self, path: str | Path) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w") as handle:
+        with atomic_open(path) as handle:
             json.dump(asdict(self), handle, indent=2, sort_keys=False)
             handle.write("\n")
         return path

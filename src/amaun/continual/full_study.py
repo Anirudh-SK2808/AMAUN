@@ -78,6 +78,7 @@ from amaun.manager.bootstrap import _loss_to_score, _validation_loss
 from amaun.manager.decision import Thresholds
 from amaun.manager.retrieval import score_candidates
 from amaun.manager.reuse_gate import GateExample, ReuseGate, ReuseGateConfig
+from amaun.utils.atomic import atomic_write_text
 from amaun.manager.targets import SupervisionExample, SupervisionSet, measure_outcome_targets
 from amaun.manager.utility_cv import FitGate, Holdout, fit_revised, fit_with_cv, revised_specs
 from amaun.manager.utility_network import load_utility_model
@@ -1128,7 +1129,7 @@ class FullStudy(DecisionStudy):
         gate = ReuseGate.fit(gate_examples, gate_cfg, run_mode=self.cfg.run_mode.value)
         gate.save(paths / "reuse_gate.json")
         fixed = self._select_fixed_rule_threshold(supervision) if supervision.examples else {"threshold": None}
-        (paths / "fixed_rule_threshold.json").write_text(json.dumps(fixed, indent=2, default=str))
+        atomic_write_text(paths / "fixed_rule_threshold.json", json.dumps(fixed, indent=2, default=str))
         self._restore_frozen()
         report = {
             "measurements": measurements,
@@ -1172,7 +1173,7 @@ class FullStudy(DecisionStudy):
         model.save(directory / "utility_network.pt", run_mode=self.cfg.run_mode.value,
                    feature_names=list(normalizer.feature_names))
         normalizer.save(directory / "normalizer.json")
-        (directory / "thresholds.json").write_text(json.dumps(thresholds.as_dict(), indent=2))
+        atomic_write_text(directory / "thresholds.json", json.dumps(thresholds.as_dict(), indent=2))
 
     def _load_model(self, directory: Path) -> "UtilityModel | None":
         if not (directory / "utility_network.pt").exists():

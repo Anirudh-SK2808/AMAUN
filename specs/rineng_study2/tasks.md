@@ -272,4 +272,19 @@
   frozen branches (changes the summation order of the fused module AMAUN's fusion shares);
   teacher and tokenisation caches (exact but under 0.5 h and ~4 min a run; the teacher cache would
   hold full-vocabulary logits of 12 seeds). *Test:* `tests/test_speedups_2026_12_18.py`.
+- [x] Run host restarts (2026-12-18, owner approval). The test VM is a Docker container; it restarts
+  every odd date at 06:18-06:23 IST (20 boots logged since 2026-11-09 in
+  `/root/early_stop/auto_recover.log`; 2026-12-07 10:57 was a host reboot) and keeps its disk, but
+  every process dies. The container's restart hook (`/root/.bashrc` PID-1 shell and
+  `/etc/default/ssh` -> `/root/early_stop/auto_recover.sh`, once per boot) no longer relaunches the
+  owner's finished projects (kept as `auto_recover_legacy_2026-12-18.sh`); it starts the CUDA MPS
+  daemon, then `/root/amaun-study2/relaunch.sh`: one launcher over both GPUs, longest first, vLLM
+  share 0.5, which resumes every unfinished run and does nothing while a Study 2 launcher is alive;
+  each session's commit goes to the run folders' `COMMITS.log` (no git on the host). The launcher
+  retries a scoring server that cannot start (its share still held) every 5 min for 2 h instead of
+  failing the job; a missing snapshot fails at once. Every file a resumed run reads back (adapters,
+  metadata, repository index, Phase 4 models, gate, normaliser, baseline step files, `decision_study`
+  JSONs) is written atomically, the bytes unchanged (`amaun.utils.atomic`). The full queue starts at
+  the 2026-12-19 restart (machine free); this boot is marked recovered so nothing starts before.
+  *Test:* `tests/test_restart_safety.py`, `tests/test_launch_study2.py` (retry, missing snapshot).
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).

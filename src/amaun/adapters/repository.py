@@ -29,6 +29,7 @@ from amaun.errors import (
     UnauthorisedRegistrationError,
 )
 from amaun.utils.logging import get_logger
+from amaun.utils.atomic import atomic_open
 
 log = get_logger("adapters.repository")
 
@@ -382,7 +383,7 @@ class AdapterRepository:
             ],
             "archived": sorted(self._archived),
         }
-        with path.open("w") as handle:
+        with atomic_open(path) as handle:
             json.dump(payload, handle, indent=2, default=str)
             handle.write("\n")
         return path

@@ -317,3 +317,48 @@ def test_a_study_stopped_after_p0_succeeds_and_its_federated_phase_waits(tmp_pat
 
 def test_first_slot_moves_a_second_launchers_ports():
     assert launch.free_port(47) >= launch.VLLM_BASE_PORT + 470
+
+
+# --------------------------------------------------------------------------------------
+# After a container restart: wait for the card instead of giving the slot up
+# --------------------------------------------------------------------------------------
+
+def test_a_server_that_fails_its_first_start_is_retried_then_the_job_runs(tmp_path, monkeypatch):
+    spec = _spec(tmp_path)
+    job = launch.plan(tmp_path, "actual", "study2")[3][0]
+    fake = tmp_path / "fake_vllm_server.py"
+    fake.write_text(FAKE_SERVER)
+    flag = tmp_path / "fail-once"
+    flag.write_text("1")
+    wrapper = tmp_path / "fake_vllm_wrapper.py"
+    wrapper.write_text(textwrap.dedent(f"""
+        import os, sys, pathlib
+        flag = pathlib.Path({str(flag)!r})
+        if flag.exists():
+            flag.unlink(); sys.exit(1)            # the card is still held: vLLM exits
+        os.execv(sys.executable, [sys.executable, {str(fake)!r}, *sys.argv[1:]])
+    """))
+    monkeypatch.setattr(launch, "server_command", lambda spec, port: [sys.executable, str(wrapper), str(spec.model_path),
+                                                                      str(port), "0", "0"])
+    run, out = tmp_path / "fake_run.py", tmp_path / "seen.json"
+    run.write_text(FAKE_RUN)
+    monkeypatch.setattr(launch, "command", lambda job, **_: [sys.executable, str(run), str(out), str(job.run_dir),
+                                                            str(launch.lock_path(job))])
+    args = argparse.Namespace(config="c.yaml", run_mode="actual", results_root=tmp_path, python=sys.executable,
+                              vllm_start_timeout=30, vllm_retry_minutes=1.0, vllm_retry_every=0.2)
+    failures: list[str] = []
+    launch.run_chain([job], "0", args, failures, slot=48, servers={job.backbone: spec})
+    assert failures == [] and not flag.exists()
+    assert _in_slot(json.loads(out.read_text())["url"], 48)
+
+
+def test_a_missing_snapshot_is_not_retried(tmp_path, fake_server, monkeypatch):
+    job = launch.plan(tmp_path, "actual", "study2")[3][0]
+    monkeypatch.setattr(launch, "command", lambda job, **_: pytest.fail("no job may start without its server"))
+    args = argparse.Namespace(config="c.yaml", run_mode="actual", results_root=tmp_path, python=sys.executable,
+                              vllm_start_timeout=30, vllm_retry_minutes=60.0, vllm_retry_every=30.0)
+    failures: list[str] = []
+    start = time.time()
+    launch.run_chain([job], "0", args, failures, slot=49,
+                     servers={job.backbone: launch.ServerSpec(tmp_path / "absent", "x", 0.5)})
+    assert len(failures) == 1 and "missing" in failures[0] and time.time() - start < 10

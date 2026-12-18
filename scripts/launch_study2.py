@@ -59,7 +59,12 @@ VLLM_PORTS_PER_SLOT = 10
 
 
 class LaunchError(RuntimeError):
-    pass
+    """A scoring server that could not be started.  ``retryable``: waiting may help (the card's
+    memory is held by others, a slow load); a missing snapshot will not come back by waiting."""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)
@@ -323,7 +328,8 @@ def start_server(job: Job, gpu: str, slot: int, spec: ServerSpec, log_dir: Path,
                  poll: float = 5.0) -> tuple[subprocess.Popen, str]:
     """Start the job's server and wait until it serves ``spec``'s snapshot; returns it and its URL."""
     if not spec.model_path.is_dir():
-        raise LaunchError(f"{spec.model_path} is missing: fetch and pin the backbone first (check_backbone.py)")
+        raise LaunchError(f"{spec.model_path} is missing: fetch and pin the backbone first (check_backbone.py)",
+                          retryable=False)
     port = free_port(slot)
     url = f"http://127.0.0.1:{port}"
     log = open(log_dir / f"{job.name}.vllm.log", "a")
@@ -375,15 +381,28 @@ def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: li
         server, lock = None, {}
         if servers is not None:
             _log(f"[gpu {gpu}] {job.name}: starting its vLLM server")
-            try:
-                server, url = start_server(job, gpu, slot, servers[job.backbone], logs,
-                                           timeout=args.vllm_start_timeout)
-            except LaunchError as exc:
-                lock_path(job).unlink(missing_ok=True)
-                failures.append(f"{job.name} (vLLM server: {exc})")
-                _log(f"[gpu {gpu}] {job.name}: FAILED, vLLM server: {exc}; see "
-                     f"{logs / (job.name + '.vllm.log')}; chain stopped")
-                return
+            # After a container restart the card may still be held by others' jobs (or ours may be
+            # loading): wait and retry rather than give the slot up (vllm_retry_minutes).
+            give_up = time.time() + 60 * float(getattr(args, "vllm_retry_minutes", 0.0))
+            every = float(getattr(args, "vllm_retry_every", 300.0))
+            attempt = 0
+            while True:
+                attempt += 1
+                try:
+                    server, url = start_server(job, gpu, slot, servers[job.backbone], logs,
+                                               timeout=args.vllm_start_timeout)
+                    break
+                except LaunchError as exc:
+                    lock_path(job).unlink(missing_ok=True)
+                    if exc.retryable and time.time() + every <= give_up:
+                        _log(f"[gpu {gpu}] {job.name}: vLLM server did not start (attempt {attempt}: {exc}); "
+                             f"retrying in {every:.0f} s")
+                        time.sleep(every)
+                        continue
+                    failures.append(f"{job.name} (vLLM server: {exc})")
+                    _log(f"[gpu {gpu}] {job.name}: FAILED, vLLM server: {exc} (attempt {attempt}); see "
+                         f"{logs / (job.name + '.vllm.log')}; chain stopped")
+                    return
             env["AMAUN_VLLM_URL"] = url
             lock = {"server_pid": server.pid, "server_url": url}
             _log(f"[gpu {gpu}] {job.name}: vLLM server {url} (pid {server.pid})")
@@ -432,6 +451,10 @@ def main() -> int:
                         help="each scoring server's share of its GPU (D-034: 0.35; less for two slots on one GPU)")
     parser.add_argument("--vllm-start-timeout", type=float, default=1800.0,
                         help="seconds a scoring server may take to load before its job fails")
+    parser.add_argument("--vllm-retry-minutes", type=float, default=120.0,
+                        help="keep retrying a scoring server that does not start (e.g. its share of the card is "
+                             "held right after a container restart) for this long before failing the job")
+    parser.add_argument("--vllm-retry-every", type=float, default=300.0, help="seconds between those retries")
     parser.add_argument("--stop-after", choices=("P0", "P1", "P2", "P3", "P4", "P5", "P6"), default=None,
                         help="end each study once this phase is done (P0: preflight and time projection); "
                              "federated phases wait; launching again without it resumes the runs")

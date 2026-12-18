@@ -25,6 +25,7 @@ from typing import Iterator, Mapping
 import torch
 
 from amaun.errors import AdapterError
+from amaun.utils.atomic import atomic_torch_save
 
 
 @dataclass
@@ -183,7 +184,7 @@ class AdapterDelta:
             "scalings": {k: v.scaling for k, v in self.items()},
             "tensors": {f"{k}::{name}": getattr(v, name) for k, v in self.items() for name in ("A", "B")},
         }
-        torch.save(payload, path)
+        atomic_torch_save(payload, path)       # never torn by a restart mid-write
         return path
 
     @classmethod

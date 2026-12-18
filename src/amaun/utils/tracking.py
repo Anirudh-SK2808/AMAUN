@@ -16,6 +16,7 @@ from typing import Any, Iterator
 
 from amaun.config import ResolvedConfig
 from amaun.utils.paths import RunPaths, assert_write_allowed, run_paths
+from amaun.utils.atomic import atomic_open
 
 SCHEMA_VERSION = 1
 
@@ -117,7 +118,7 @@ class ExperimentTracker:
     def _write_json(self, target: Path, payload: Any) -> None:
         assert_write_allowed(target, self.cfg.run_mode)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("w") as handle:
+        with atomic_open(target) as handle:
             json.dump(_jsonable(payload), handle, indent=2, sort_keys=False)
             handle.write("\n")
 

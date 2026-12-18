@@ -30,6 +30,7 @@ import torch
 import torch.nn as nn
 
 from amaun.errors import ManagerError
+from amaun.utils.atomic import atomic_torch_save
 
 # Head order is fixed and must match the target vector's order everywhere.
 OUTCOME_HEADS = ("primary_score", "forgetting", "confidence", "memory", "communication", "long_term_loss")
@@ -147,7 +148,7 @@ class UtilityNetwork(nn.Module):
     def save(self, path: Path | str, *, run_mode: str, feature_names: Sequence[str]) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
+        atomic_torch_save(
             {
                 "state_dict": self.state_dict(),
                 "input_dim": self.input_dim,
@@ -362,7 +363,7 @@ class RidgeUtility(nn.Module):
     def save(self, path: Path | str, *, run_mode: str, feature_names: Sequence[str]) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"kind": self.kind, "state_dict": self.state_dict(), "input_dim": self.input_dim,
+        atomic_torch_save({"kind": self.kind, "state_dict": self.state_dict(), "input_dim": self.input_dim,
                     "heads": list(self.heads), "lam": self.lam, "run_mode": run_mode,
                     "feature_names": list(feature_names)}, path)
         return path

@@ -45,6 +45,7 @@ from amaun.data.registry import TaskSpec
 from amaun.data.splits import SplitName, TaskSplits, manager_guard
 from amaun.errors import ManagerError
 from amaun.utils.logging import get_logger
+from amaun.utils.atomic import atomic_write_text
 
 log = get_logger("manager.reuse_gate")
 
@@ -299,7 +300,7 @@ class ReuseGate:
     def save(self, path: Path | str) -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.as_dict(), indent=2) + "\n")
+        atomic_write_text(path, json.dumps(self.as_dict(), indent=2) + "\n")
         return path
 
     @classmethod

@@ -57,6 +57,7 @@ from amaun.training.lora_trainer import _build_scheduler
 from amaun.utils.logging import get_logger
 from amaun.utils.seed import set_all_seeds
 from amaun.utils.resources import cleanup
+from amaun.utils.atomic import atomic_torch_save
 
 log = get_logger("baselines.continual_lora")
 
@@ -695,7 +696,7 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
         elif method == "inflora":
             trained, record = inflora_branch(study, task_id, branches, branch_id, settings, bases)
             method_file = ("bases", root / f"bases-after-{index:02d}.pt")
-            torch.save(bases, method_file[1])
+            atomic_torch_save(bases, method_file[1])
         else:
             router.add_task(seed=_seed(f"{name}:{task_id}"))
             router.to(study.backbone.device)
@@ -719,7 +720,7 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
             finally:
                 routed.teardown()
             method_file = ("sapt", root / f"sapt-after-{index:02d}.pt")
-            torch.save({"router": router.state_dict(), "memory": memory}, method_file[1])
+            atomic_torch_save({"router": router.state_dict(), "memory": memory}, method_file[1])
         path = root / f"{index:02d}-{task_id}.pt"
         trained.save(path)
         branches.append(trained)
