@@ -299,4 +299,12 @@
   lock writes now atomic; (4) `fsync` before every atomic rename and of the directory after it
   (a host crash, not only a restart); orphaned vLLM export folders (`client-*`, up to ~2 GB per
   killed job; 241 MB from attempt 2 found) are removed by the relaunch script when nothing is alive.
+- [x] Answer-format amendment (D-038, 2026-12-19). The evening run of 2026-12-18 (Ministral and Qwen
+  seed 1234, Phases 0-2, commit `041c56a`) showed zero-shot label answers cut off before the label
+  (Ministral IMDb 0.003); measured on VALIDATION on the running servers, one answer-format line fixes
+  it for label, extractive-QA, FinQA and dialogue prompts, and a 512-token cap fixes GSM8K's
+  truncation. Overrides in `study2.yaml` only (Study 1 untouched). The changed tasks' train /
+  validation / support splits are drawn afresh (the split hash includes the prompt); TEST rows stay.
+  All runs restart from Phase 0; the evening run is archived. *Test:* `tests/test_answer_format_d038.py`.
+- [ ] Re-run `--prepare-only` on the run host with D-038 (irony and GSM8K use their whole pools).
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).

@@ -20,6 +20,40 @@ experiment:
 
 # ---- Study 2 task pool (C9): 12 seed tasks (>= 2 per family) and 12 held-out tasks ----------------
 datasets:
+  # D-038 (authors, 2026-12-19): answer-format lines, measured on VALIDATION only (zero-shot
+  # answers ran past the answer cap or were sentences where the metric expects a label, span or
+  # number). Duplicates inherit: sentiment-B from sentiment, qa-B from qa. GSM8K: the cap only.
+  tasks:
+    sentiment:
+      prompt_template: "Classify the sentiment of the following movie review as positive or negative. Answer with only the label, nothing else.\n\nReview:\n{text}\n\nSentiment:"
+    topic:
+      prompt_template: "Classify the topic of the following news article as World, Sports, Business or Sci/Tech. Answer with only the label, nothing else.\n\nArticle:\n{text}\n\nTopic:"
+    yelp:
+      prompt_template: "Classify the sentiment of the following review as positive or negative. Answer with only the label, nothing else.\n\nReview:\n{text}\n\nSentiment:"
+    rotten:
+      prompt_template: "Classify the sentiment of the following movie review as positive or negative. Answer with only the label, nothing else.\n\nReview:\n{text}\n\nSentiment:"
+    irony:
+      prompt_template: "Classify the following tweet as ironic or not ironic. Answer with only the label, nothing else.\n\nTweet:\n{text}\n\nLabel:"
+    hate:
+      prompt_template: "Classify the following tweet as hateful or not hateful. Answer with only the label, nothing else.\n\nTweet:\n{text}\n\nLabel:"
+    dbpedia:
+      prompt_template: "Classify the following Wikipedia entry as one of: Company, EducationalInstitution, Artist, Athlete, OfficeHolder, MeanOfTransportation, Building, NaturalPlace, Village, Animal, Plant, Album, Film, WrittenWork. Answer with only the label, nothing else.\n\nTitle: {title}\n\nText:\n{content}\n\nCategory:"
+    nli:
+      prompt_template: "Does the premise entail the hypothesis? Answer entailment, neutral or contradiction. Answer with only the label, nothing else.\n\nPremise: {premise}\nHypothesis: {hypothesis}\n\nAnswer:"
+    boolq:
+      prompt_template: "Answer the question with yes or no, using the passage. Answer with only the label, nothing else.\n\nPassage:\n{passage}\n\nQuestion: {question}?\n\nAnswer:"
+    domain:
+      prompt_template: "You are a financial analyst. Use the context to answer. Answer with only the final number.\n\nContext:\n{context}\n\nQuestion: {question}\n\nAnswer:"
+    qa:
+      prompt_template: "Answer the question using only the context. Answer with a short span copied from the context.\n\nContext:\n{context}\n\nQuestion: {question}\n\nAnswer:"
+    adv_qa:
+      prompt_template: "Answer the question using only the context. Answer with a short span copied from the context.\n\nContext:\n{context}\n\nQuestion: {question}\n\nAnswer:"
+    squad_v2:
+      prompt_template: "Answer the question using only the context. If the context does not contain the answer, answer unanswerable. Otherwise answer with a short span copied from the context.\n\nContext:\n{context}\n\nQuestion: {question}\n\nAnswer:"
+    dialog:
+      prompt_template: "Continue the conversation naturally. Reply with only the next line of the conversation.\n\n{history}\n\nResponse:"
+    gsm8k:
+      max_target_tokens: 512      # was 256: 55-65 % of zero-shot solutions ran past it
   order: [sum, xsum, qa, qa-B, domain, sentiment, sentiment-B, instr, longform, dialog, ner, topic,
           yelp, rotten, adv_qa, billsum, fewnerd, irony, hate, squad_v2, dbpedia, gsm8k, nli, boolq]
 

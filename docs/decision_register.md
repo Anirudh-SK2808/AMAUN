@@ -1516,6 +1516,65 @@ GSM8K (7 473) use their whole training pools with zero slack, so one duplicate o
 aborts `build_splits`; run `scripts/run_study2.py --prepare-only` on the run host before launch (not run
 here: it downloads the datasets).
 
+## D-038 — Answer-format lines for Study 2's label, span, number and dialogue tasks; GSM8K's answer cap
+
+**Status:** `RESOLVED` 2026-12-19 — decided by the authors after the zero-shot answers were measured on
+VALIDATION; before any hypothesis-bearing phase (Phases 3-7) of any Study 2 run.
+
+**Finding.** The registered prompts name the labels but never ask for the label alone, and label tasks
+cap the answer at 4 tokens: an instruct model that opens with a sentence is cut off before the label.
+Ministral 3 8B answered "The sentiment of this" and "The topic of this" (zero-shot IMDb accuracy 0.003,
+AG News 0.07 on TEST in the evening run of 2026-12-18); Gemma 4 E4B failed the same way in the C6
+vLLM validation of 2026-12-18 ("Sentiment: **Positive", 0.0 on every row), and Qwen2.5-1.5B on topic,
+hate and dbpedia ("The topic of the", "Label: Hateful"). Generative tasks had the same fault: FinQA
+answers were a calculation cut off at 128 tokens before the number, extractive QA answers were full
+sentences, Ministral's dialogue turns were stage directions, and 55-65 % of zero-shot GSM8K solutions
+ran past the 256-token cap before "####". The backbone-alone option (BACKBONE) was therefore
+artificially weak, by a different amount on each backbone -- a confound of exactly the cross-backbone
+comparison Study 2 answers, and an implausible zero-shot baseline for any reader.
+
+**Measured (VALIDATION only, 2026-12-19, the running vLLM servers; the study's own prompt rendering,
+caps, stop tokens and metric code; registered prompt -> with the line).** Ministral / Qwen, 40 examples
+per label task, 20 per generative task:
+
+| Task | Line | Ministral | Qwen |
+|---|---|---|---|
+| sentiment | label | 0.00 -> 0.85 | 0.85 -> 0.85 |
+| topic | label | 0.05 -> 0.78 | 0.23 -> 0.78 |
+| yelp | label | 0.05 -> 0.90 | 0.75 -> 0.93 |
+| irony | label | 0.00 -> 0.53 | 0.50 -> 0.48 |
+| hate | label | 0.00 -> 0.78 | 0.35 -> 0.55 |
+| dbpedia | label | 0.33 -> 0.88 | 0.55 -> 0.83 |
+| nli | label | 0.68 -> 0.78 | 0.63 -> 0.70 |
+| boolq | label | 0.80 -> 0.80 | 0.73 -> 0.75 |
+| domain (FinQA) | number | 0.015 -> 0.358 | 0.016 -> 0.127 |
+| qa | span | 0.58 -> 0.78 | 0.55 -> 0.86 |
+| squad_v2 | span | 0.48 -> 0.70 | 0.47 -> 0.74 |
+| adv_qa | span | 0.45 -> 0.53 | 0.21 -> 0.23 |
+| dialog | next line | 0.04 -> 0.09 | 0.10 -> 0.12 |
+| gsm8k | cap 256 -> 512 | 0.50 -> 0.85 | 0.35 -> 0.75 |
+
+**Decision.** One line appended to the first sentence of the prompt (`study2.yaml`
+`datasets.tasks`; Study 1's prompts untouched): "Answer with only the label, nothing else." for the ten
+label tasks (sentiment, sentiment-B, topic, yelp, rotten, irony, hate, dbpedia, nli, boolq); "Answer
+with only the final number." for domain; "Answer with a short span copied from the context." for qa,
+qa-B and adv_qa ("Otherwise answer ...", after its unanswerable rule, for squad_v2); "Reply with only
+the next line of the conversation." for dialog. GSM8K keeps its prompt and gets a 512-token answer cap
+(a brevity line also helped, but changes how the model reasons; the cap only removes the truncation).
+Unchanged: metrics, targets, every other cap and prompt (sum, xsum, billsum, instr, longform, ner,
+fewnerd: their outputs were style, not a format failure), AMAUN, the criteria. Trained adapters learn
+the target format either way; the change matters for the backbone-alone option and every zero-shot
+score, in every phase that generates (Phase 1, Phase 5's options and gate probes, amaun_v2's
+backbone step, Phase 6). Gemma 4 was not probed (no server free that night); the C6 validation showed
+the same failure.
+
+**Consequences.** Split assignment hashes the rendered prompt (`Example.example_id`), so the changed
+tasks' train / validation / support examples are drawn afresh (TEST rows are chosen by index and stay
+the same); the six changed tasks Study 2 shares with Study 1 (qa, qa-B, sentiment, sentiment-B, domain,
+dialog) no longer have Study 1's split digests. The config hash changes: every run starts again from
+Phase 0 (the evening run of 2026-12-18, Phases 0-2, is archived, not reported). Disclosed in the paper
+as a protocol amendment with this table.
+
 ## Summary
 
 | ID | Topic | Status | Blocks |
@@ -1557,3 +1616,4 @@ here: it downloads the datasets).
 | D-035 | Code review fixes before launch: gradient-probe memory, re-compression crash, projection priced per path, both-roles holdout, stream merge counts, baselines' longform forgetting, gate draws, federated shards; 3A caching | RESOLVED 2026-12-18 (approved by the authors; #7 and #8 decided in D-036; 3B open for day one) | — |
 | D-036 | ELI5 judged by its gain over zero-shot in Phase 3, Phase 5's forgetting and compress_val (review #7); divergence features kept on 2 probe examples, as in Study 1 (review #8) | RESOLVED 2026-12-18 (decided by the authors) | — |
 | D-037 | Second review fixes: InfLoRA memory/device, launcher resume, vLLM export dirs, baseline resume, chunked eval losses, SAPT reflection, federated arm parity, ELI5 in amaun_v2/cap rule/report, B2-B7, baseline parity (AMAUN's init and dropout); D-033 amended (backbone-balanced pooled row, per-backbone seed gate, task-clustered federated bootstrap, gain scale for ELI5) | RESOLVED 2026-12-18 (decided by the authors; irony/GSM8K slack open for day one) | — |
+| D-038 | Answer-format lines for the label, extractive-QA, FinQA and dialogue prompts; GSM8K's answer cap 512 (zero-shot answers ran past the cap or missed the metric's format) | RESOLVED 2026-12-19 (decided by the authors on VALIDATION measurements; all runs restart) | — |
