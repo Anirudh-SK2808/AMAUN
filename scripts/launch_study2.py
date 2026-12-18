@@ -111,7 +111,10 @@ def status(job: Job) -> str:
             if "P7" in data and not data.get("aborted"):
                 return "done"
     elif (ds / "federated_summary.json").exists():
-        return "done"
+        # A federated phase whose settings recorded failures is not done (review 3.7): resuming
+        # retries the failed settings (finished ones are checkpoint units and are skipped).
+        if not json.loads((ds / "federated_summary.json").read_text()).get("failures"):
+            return "done"
     return "resume" if (ds / "checkpoint" / "state.json").exists() else "new"
 
 
@@ -138,10 +141,15 @@ def plan(results_root: Path, run_mode: str, experiment_id: str, backbones=BACKBO
     return items
 
 
-def command(job: Job, *, config: str, run_mode: str, results_root: Path, python: str) -> list[str]:
+def command(job: Job, *, config: str, run_mode: str, results_root: Path, python: str,
+            state: str | None = None) -> list[str]:
+    """The job's command line.  ``state`` is the job's :func:`status` taken *before* this launcher
+    wrote its lock (review 1.2): once the lock names the launcher, ``status`` reads ``running``, and
+    a resumable job would start without ``--resume`` and refuse its own checkpoint."""
+    state = status(job) if state is None else state
     cmd = [python, job.script, "--config", config, "--run-mode", run_mode, "--backbone", job.backbone,
            "--seed", str(job.seed), "--device", "cuda", "--results-root", str(results_root)]
-    if job.kind == "federated" or status(job) == "resume":
+    if job.kind == "federated" or state == "resume":
         cmd.append("--resume")
     return cmd
 
@@ -192,24 +200,59 @@ def served_root(url: str) -> str | None:
     return next((m.get("root") for m in models if m.get("id") == "base"), None)
 
 
-def _is_server(pid: int) -> bool:
-    """Whether ``pid`` is still a scoring server (not a process that reused a dead server's pid)."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return False                     # another user's process: never ours
+def _command_line(pid: int) -> str:
     proc = Path(f"/proc/{pid}/cmdline")
     if proc.exists():
-        line = proc.read_bytes().replace(b"\0", b" ").decode(errors="replace")
-    else:
-        line = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
-    return "vllm" in line
+        try:
+            return proc.read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            return ""
+    return subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+
+
+def _group_commands(pgid: int) -> list[str]:
+    """Command lines of every live process in process group ``pgid``."""
+    listing = subprocess.run(["ps", "-A", "-o", "pgid=,command="], capture_output=True, text=True).stdout
+    out = []
+    for line in listing.splitlines():
+        head, _, command = line.strip().partition(" ")
+        if head.isdigit() and int(head) == pgid:
+            out.append(command)
+    return out
+
+
+def _is_server(pid: int) -> bool:
+    """Whether ``pid``'s server is still running: the server (started in its own session, so its
+    process group is ``pid``) or any process left in that group -- vLLM's engine workers hold the GPU
+    share and can outlive the API server (review 1.2).  A process that merely reused a dead leader's
+    pid is not counted: while any member of the group lives the pid cannot be reused, and a group
+    with no vLLM process is not ours."""
+    try:
+        os.kill(pid, 0)
+        leader_alive = True
+    except ProcessLookupError:
+        leader_alive = False
+    except PermissionError:
+        return False                     # another user's process: never ours
+    if leader_alive:
+        try:
+            own_group = os.getpgid(pid) == pid
+        except ProcessLookupError:
+            own_group = False
+        if "vllm" in _command_line(pid).lower():
+            return True
+        if not own_group:
+            return False                 # a reused pid outside the server's group
+    try:
+        os.killpg(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return any("vllm" in line.lower() for line in _group_commands(pid))
 
 
 def stop_server(pid: int, grace: float = 60.0) -> None:
-    """SIGTERM the server's process group (the API server and its engine), SIGKILL after ``grace``."""
+    """SIGTERM the server's process group (the API server and its engine), SIGKILL after ``grace``.
+    Also when only the engine is left: the group is signalled, not the (possibly dead) leader."""
     if not _is_server(pid):
         return
     try:
@@ -287,7 +330,7 @@ def start_server(job: Job, gpu: str, slot: int, spec: ServerSpec, log_dir: Path,
             raise LaunchError(f"the vLLM server exited with {process.returncode} before serving")
         root = served_root(url)
         if root is not None:
-            if Path(root) != spec.model_path:
+            if Path(root).resolve() != spec.model_path.resolve():      # data/models may be a symlink
                 stop_server(process.pid)
                 raise LaunchError(f"{url} serves {root}, not {spec.model_path}")
             return process, url
@@ -325,9 +368,10 @@ def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: li
             env["AMAUN_VLLM_URL"] = url
             lock = {"server_pid": server.pid, "server_url": url}
             _log(f"[gpu {gpu}] {job.name}: vLLM server {url} (pid {server.pid})")
+        code: int | None = None
         try:
             cmd = command(job, config=args.config, run_mode=args.run_mode, results_root=args.results_root,
-                          python=args.python)
+                          python=args.python, state=state)
             _log(f"[gpu {gpu}] {job.name}: start ({state}) {' '.join(cmd[1:])}")
             with open(logs / f"{job.name}.log", "a") as log:
                 process = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, env=env)
@@ -338,7 +382,8 @@ def run_chain(chain: list[Job], gpu: str, args: argparse.Namespace, failures: li
             if server is not None:
                 stop_server(server.pid)
                 server.wait()
-        lock_path(job).unlink(missing_ok=True)
+            # Never leave a lock naming this (live) launcher behind, even if the job failed to start.
+            lock_path(job).unlink(missing_ok=True)
         if code != 0 or status(job) != "done":
             failures.append(f"{job.name} (exit {code}, status {status(job)})")
             _log(f"[gpu {gpu}] {job.name}: FAILED (exit {code}); see {logs / (job.name + '.log')}; chain stopped")

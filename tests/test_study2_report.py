@@ -284,9 +284,13 @@ def _tau_run(tmp_path: Path) -> Path:
     _write(run / "config_used.json", {"config": {"study2": {}}})
 
     def payload(decision: dict) -> dict:
-        options = {"CREATE": {"adapters_after": 13, "training_seconds": 10.0},
-                   "BACKBONE": {"adapters_after": 12, "training_seconds": 0.0},
-                   "FUSE:seed-a": {"adapters_after": 12, "training_seconds": 5.0}}
+        common = {"old_drops": {}, "per_example": [], "new_task_metric": "accuracy"}
+        options = {"CREATE": {"adapters_after": 13, "training_seconds": 10.0, "new_task_score": 0.80,
+                              "stored_bytes": 13, **common},
+                   "BACKBONE": {"adapters_after": 12, "training_seconds": 0.0, "new_task_score": 0.79,
+                                "stored_bytes": 12, **common},
+                   "FUSE:seed-a": {"adapters_after": 12, "training_seconds": 5.0, "new_task_score": 0.79,
+                                   "stored_bytes": 12, **common}}
         return {"decisions": {"amaun_v2": decision}, "utilities": {"amaun": {"seed-a": 0.3}, "amaun_v0": {}},
                 "options": options,
                 "policy_outcomes": {"no_cap": {"oracle": {"option": "BACKBONE"},

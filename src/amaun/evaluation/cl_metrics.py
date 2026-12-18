@@ -116,13 +116,15 @@ def compute(matrix: PerformanceMatrix) -> ContinualMetrics:
     # Forgetting and BWT over tasks seen before the last one.
     prior = order[:-1]
     forgetting_terms, bwt_terms = [], []
-    for task in prior:
+    for position, task in enumerate(prior):
         final_value = matrix.get(final_row, task)
         if final_value is None:
             continue
+        # The best score *after learning* the task (rows j .. T-1): a row before the task was learned
+        # holds its zero-shot score, which is not something that can be forgotten (review 4).
         peaks = [
             matrix.get(row, task)
-            for row in order[:-1]
+            for row in order[position:-1]
             if matrix.get(row, task) is not None
         ]
         if peaks:

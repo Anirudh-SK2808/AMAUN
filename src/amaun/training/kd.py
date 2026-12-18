@@ -49,6 +49,11 @@ class KDConfig:
         if missing:
             raise FusionError(f"kd config missing keys: {missing}")
         teacher = str(section["teacher"])
+        if section.get("top_p_truncation") is not None:
+            # Never implemented: the teacher cache always holds the full distribution.  Refused
+            # rather than logged as if it applied (review 4).
+            raise FusionError("kd.top_p_truncation is not implemented (the full teacher distribution is "
+                              "always cached); set it to null")
         if teacher != "pre_merge_old_adapter":
             raise FusionError(
                 f"kd.teacher must be 'pre_merge_old_adapter' (idea.md S16.9); got '{teacher}'. "
@@ -148,7 +153,9 @@ def kd_loss(
     shift_student = student_logits[:, :-1, :]
     mask = response_mask(labels).to(shift_student.device)
     if mask.sum() == 0:
-        return torch.zeros((), device=shift_student.device, dtype=shift_student.dtype)
+        # No response position: zero, but on the student's graph, so ``(lambda * L_KD).backward()``
+        # still runs (a constant zero has no grad_fn and crashed it; review 4).
+        return shift_student[mask].sum() * 0.0
 
     # Both operands are reduced to the masked positions before the fp32 softmaxes, which is
     # numerically identical to masking afterwards and avoids three full-size fp32 copies.

@@ -34,16 +34,30 @@ def main() -> int:
     parser.add_argument("--stream", default=None,
                         help="B7 stream (stream_<name>.json); default: random_amaun_v2_no_cap or amaun_no_cap")
     args = parser.parse_args()
-    cfg = resolve(load_config(args.config, config_root=args.config_root), run_mode=args.run_mode, device="cpu")
+    # The run's own seed and backbone (review 3.6): the B2 / B4 refits seed their models from the
+    # config's seed, so seeds 2345 and 3456 must not be re-analysed under the default 1234.
+    used_path = Path(args.run) / "config_used.json"
+    used = json.loads(used_path.read_text()) if used_path.exists() else {}
+    raw = load_config(args.config, config_root=args.config_root)
+    backbone = (used.get("backbone") or {}).get("name")
+    if backbone:
+        raw["model"] = {**(raw.get("model") or {}), "backbone": backbone}
+    cfg = resolve(raw, run_mode=args.run_mode, device="cpu",
+                  seed=int(used["seed"]) if used.get("seed") is not None else None)
     report = run_all(Path(args.run), cfg, policy=args.policy, stream=args.stream)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(report, indent=2, default=str))
+    failed = []
     for name, value in report.items():
         if isinstance(value, dict) and "error" in value:
             print(f"{name}: ERROR {value['error']}")
+            failed.append(name)
         elif isinstance(value, dict):
             print(f"{name}: ok")
-    print(f"report: {args.out}")
+    print(f"report: {args.out} (seed {cfg.seed})")
+    if failed:
+        print(f"{len(failed)} analysis/analyses failed: {', '.join(failed)}")
+        return 1
     return 0
 
 

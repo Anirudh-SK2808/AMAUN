@@ -20,6 +20,7 @@ from amaun.data.splits import Example, SplitAccessGuard, SplitName
 from amaun.errors import EvaluationError, SplitAccessViolation
 from amaun.evaluation.task_metrics import compute_with_examples
 from amaun.models.generation import GenerationConfig, eos_kwarg
+from amaun.training.output_loss import lm_loss
 from amaun.utils.logging import get_logger
 
 log = get_logger("evaluation.evaluator")
@@ -67,6 +68,10 @@ class Evaluator:
         self.keep_samples = keep_samples
         #: Model-based metrics (e.g. ``{"bertscore_f1": BERTScorer}``), shared by every arm.
         self.scorers = dict(scorers or {})
+        #: ``training.output_loss_chunk`` for the teacher-forced loss (Study 2 sets it; None = the
+        #: registered full-logit path): the output layer runs on chunks of answer positions, so a
+        #: batch never holds ``[batch, positions, vocabulary]`` logits (review 1.5, Gemma 4's 262k).
+        self.loss_chunk: int | None = None
 
     @torch.no_grad()
     def evaluate(
@@ -114,8 +119,12 @@ class Evaluator:
                 max_target_tokens=task.max_target_tokens,
                 prompt_truncation=task.prompt_truncation,
             ).to(device)
-            logits = model(input_ids=batch.input_ids, attention_mask=batch.attention_mask).logits
-            losses.append(float(masked_cross_entropy(logits, batch.labels)))
+            if self.loss_chunk:
+                losses.append(float(lm_loss(model, batch, chunk=self.loss_chunk)))
+            else:
+                logits = model(input_ids=batch.input_ids, attention_mask=batch.attention_mask).logits
+                losses.append(float(masked_cross_entropy(logits, batch.labels)))
+                del logits
 
             if self.generation.batch_size <= 1:
                 for example in chunk:

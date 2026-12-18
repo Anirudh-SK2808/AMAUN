@@ -25,6 +25,8 @@ QR factorisations of ``B`` and ``A^T``, which costs ``O(r^2(d+r))`` instead of
 
 from __future__ import annotations
 
+import re
+
 import math
 from typing import Any
 
@@ -98,6 +100,11 @@ def numerical_rank(singular_values: torch.Tensor, tolerance: float) -> int:
     return int((singular_values > cutoff).sum())
 
 
+def _natural_key(key: str) -> list:
+    """Sort key ordering digit runs numerically: ``layers.2`` before ``layers.10``."""
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", key)]
+
+
 class ParameterFeatures(FeatureFamily):
     name = "parameter"
 
@@ -129,8 +136,11 @@ class ParameterFeatures(FeatureFamily):
 
         frobenius, l2, variances, rank_gaps, sv_distances = [], [], [], [], []
         temp_norms, candidate_norms = [], []
+        # The SVD features cover the first ``max_svd_layers`` modules in *numeric* layer order
+        # (layers.0, layers.1, layers.2, ...); the plain sort put layers.10-19 before layers.2-9 (review 4).
+        svd_keys = set(sorted(shared, key=_natural_key)[:max_svd_layers])
 
-        for index, key in enumerate(shared):
+        for key in shared:
             temp_layer, candidate_layer = temp[key], candidate[key]
             difference = effective_difference_norm(temp_layer, candidate_layer)
             frobenius.append(difference)
@@ -139,16 +149,18 @@ class ParameterFeatures(FeatureFamily):
             temp_norms.append(effective_frobenius_norm(temp_layer))
             candidate_norms.append(effective_frobenius_norm(candidate_layer))
 
-            if index < max_svd_layers:
+            if key in svd_keys:
                 temp_sv = effective_singular_values(temp_layer)
                 candidate_sv = effective_singular_values(candidate_layer)
                 rank_gaps.append(
                     abs(numerical_rank(temp_sv, tolerance) - numerical_rank(candidate_sv, tolerance))
                 )
-                width = min(temp_sv.numel(), candidate_sv.numel())
-                sv_distances.append(
-                    float(torch.linalg.norm(temp_sv[:width] - candidate_sv[:width]))
-                )
+                # Unequal ranks (a rank-2r fused candidate): the shorter spectrum is zero-padded, so the
+                # extra singular values count in the distance instead of being cut off (review 4).
+                width = max(temp_sv.numel(), candidate_sv.numel())
+                sv_distances.append(float(torch.linalg.norm(
+                    torch.nn.functional.pad(temp_sv.float(), (0, width - temp_sv.numel()))
+                    - torch.nn.functional.pad(candidate_sv.float(), (0, width - candidate_sv.numel())))))
 
         n_layers = declared_layers or len(shared)
         out: dict[str, float | None] = {}

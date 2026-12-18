@@ -23,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from amaun.config import resolve
-from amaun.continual.study2 import Study2
+from amaun.continual.study2 import Study2, check_data_unchanged, check_run_preconditions
 from amaun.data.splits import SplitName
 from amaun.experiment import add_common_arguments, prepare_data, resolve_from_args
 from amaun.models.backbone import load_backbone
@@ -47,9 +47,14 @@ def main() -> int:
     if args.experiment_id is None:
         cfg = resolve(cfg.raw, run_mode=cfg.run_mode, seed=cfg.seed, device=args.device,
                       experiment_id=f"{cfg.experiment_id}-{cfg.backbone.name}-s{cfg.seed}")
+    # Every guard before anything is written to the run directory (review 3.7).
+    problems = check_run_preconditions(cfg, results_root=args.results_root, resume=args.resume,
+                                       federated=True, strict=not args.prepare_only)
+    for problem in problems:
+        print(f"WARNING (prepare-only): {problem}")
     # Before any CUDA context exists: cuBLAS reads its workspace setting at initialisation.
     determinism = configure_determinism(bool(cfg.get("experiment.deterministic", False)))
-    tracker = ExperimentTracker(cfg, base=args.results_root).start()
+    tracker = ExperimentTracker(cfg, base=args.results_root).start(resume=args.resume)
     data = prepare_data(cfg)
     split_sizes = {task_id: splits.counts() for task_id, splits in data.splits.items()}
     data_payload = {
@@ -59,7 +64,8 @@ def main() -> int:
         "provenance": {task_id: splits.provenance for task_id, splits in data.splits.items()},
         "determinism": determinism,
     }
-    tracker.write_json("decision_study/data.json", data_payload)
+    if not (args.resume and check_data_unchanged(tracker.paths.root / "decision_study" / "data.json", data_payload)):
+        tracker.write_json("decision_study/data.json", data_payload)
     print(smoke_label(cfg.run_mode))
     for task_id, counts in split_sizes.items():
         print(f"  {task_id:<12} " + "  ".join(f"{name.value}={counts[name.value]}" for name in SplitName))
@@ -75,6 +81,10 @@ def main() -> int:
                       resume=args.resume, data_payload=data_payload)
     summary = study.run_federated()
     print(json.dumps(summary, indent=2, default=str))
+    if summary.get("failures"):
+        # The launcher must not take a phase with failed settings for done (review 3.7).
+        print(f"\n{len(summary['failures'])} federated setting(s) failed; rerun with --resume to retry them")
+        return 1
     print(f"results: {tracker.paths.root}")
     return 0
 

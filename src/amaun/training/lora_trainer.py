@@ -148,6 +148,13 @@ class TrainingRecord:
 
 
 def _build_scheduler(optimizer: torch.optim.Optimizer, cfg: TrainingConfig, total_steps: int):
+    """Linear warm-up then ``cfg.scheduler``, stepped after every optimiser step.
+
+    ``LambdaLR`` applies ``lr_lambda(0) = 0 / warmup = 0`` to the *first* optimiser step, so step 0
+    leaves the adapter unchanged (only AdamW's moment estimates move).  Kept as it is: every AMAUN
+    adapter of Study 1 and Study 2, every fusion-free trainer and the continual-LoRA baselines share
+    this scheduler, so all arms lose the same one step (review 2.7; with ``max_steps: 2`` on the
+    dummy tier that is half of a smoke test's steps, which only checks the plumbing)."""
     warmup = max(1, int(cfg.warmup_ratio * total_steps))
 
     def lr_lambda(step: int) -> float:
@@ -166,16 +173,26 @@ def _build_scheduler(optimizer: torch.optim.Optimizer, cfg: TrainingConfig, tota
 
 
 @torch.inference_mode()
-def evaluate_loss(model: Any, loader: GuardedLoader, device: str, *, max_batches: int | None = None) -> float:
-    """Mean masked CE over a loader.  Used for early stopping and for ``L_val`` features."""
+def evaluate_loss(model: Any, loader: GuardedLoader, device: str, *, max_batches: int | None = None,
+                  chunk: int | None = None, head_model: Any | None = None) -> float:
+    """Mean masked CE over a loader.  Used for early stopping and for ``L_val`` features.
+
+    ``chunk`` (``training.output_loss_chunk``, Study 2) computes each batch's loss with the output
+    layer in chunks of answer positions (:func:`amaun.training.output_loss.lm_loss`, the same mean up
+    to summation order), so a batch never holds ``[batch, positions, vocabulary]`` logits -- at batch
+    16 on Gemma 4's 262k vocabulary that spike is the one the training step avoids (review 1.5).
+    ``head_model`` owns the output layer (default ``model``).  ``None``: the registered full-logit path."""
     model.eval()
     total, count = 0.0, 0
     for index, batch in enumerate(loader):
         if max_batches is not None and index >= max_batches:
             break
         batch = batch.to(device)
-        logits = model(input_ids=batch.input_ids, attention_mask=batch.attention_mask).logits
-        total += float(masked_cross_entropy(logits, batch.labels))
+        if chunk:
+            total += float(lm_loss(head_model if head_model is not None else model, batch, chunk=chunk, call=model))
+        else:
+            logits = model(input_ids=batch.input_ids, attention_mask=batch.attention_mask).logits
+            total += float(masked_cross_entropy(logits, batch.labels))
         count += 1
     model.train()
     return total / max(1, count)
@@ -228,148 +245,164 @@ def train_adapter(
     set_all_seeds(seed)
 
     hooks_before = embedding_hook_ids(backbone.model)
-    if train_cfg.gradient_checkpointing:
-        peft_model.gradient_checkpointing_enable()
-        if hasattr(peft_model, "enable_input_require_grads"):
-            peft_model.enable_input_require_grads()
-        # Both calls above are known to re-enable grads on base modules; re-assert (I1.3).
-        assert_backbone_frozen(peft_model)
+    try:
+        if train_cfg.gradient_checkpointing:
+            peft_model.gradient_checkpointing_enable()
+            if hasattr(peft_model, "enable_input_require_grads"):
+                peft_model.enable_input_require_grads()
+            # Both calls above are known to re-enable grads on base modules; re-assert (I1.3).
+            assert_backbone_frozen(peft_model)
 
-    params = trainable_parameters(peft_model)
-    if not params:
-        raise ConfigError("no trainable parameters after LoRA injection")
-    # Invariant I4.1: the optimiser may only ever see adapter parameters.
-    optimizer = torch.optim.AdamW(params, lr=train_cfg.learning_rate, weight_decay=train_cfg.weight_decay)
+        params = trainable_parameters(peft_model)
+        if not params:
+            raise ConfigError("no trainable parameters after LoRA injection")
+        # Invariant I4.1: the optimiser may only ever see adapter parameters.
+        optimizer = torch.optim.AdamW(params, lr=train_cfg.learning_rate, weight_decay=train_cfg.weight_decay)
 
-    plan = BatchPlan(batch_size=train_cfg.batch_size, shuffle=True, seed=seed)
-    train_loader = GuardedLoader(guard, SplitName.TRAIN, task, backbone.tokenizer, plan)
-    val_loader = None
-    if SplitName.VALIDATION in guard.permitted:
-        val_loader = GuardedLoader(
-            guard, SplitName.VALIDATION, task, backbone.tokenizer,
-            BatchPlan(batch_size=train_cfg.batch_size, shuffle=False, seed=seed),
-            max_examples=train_cfg.intermediate_eval_examples,
+        plan = BatchPlan(batch_size=train_cfg.batch_size, shuffle=True, seed=seed)
+        train_loader = GuardedLoader(guard, SplitName.TRAIN, task, backbone.tokenizer, plan)
+        val_loader = None
+        if SplitName.VALIDATION in guard.permitted:
+            val_loader = GuardedLoader(
+                guard, SplitName.VALIDATION, task, backbone.tokenizer,
+                BatchPlan(batch_size=train_cfg.batch_size, shuffle=False, seed=seed),
+                max_examples=train_cfg.intermediate_eval_examples,
+            )
+
+        batches_per_epoch = max(1, len(train_loader))
+        steps_per_epoch = max(1, batches_per_epoch // train_cfg.gradient_accumulation_steps)
+        total_steps = train_cfg.max_steps or max(1, int(steps_per_epoch * train_cfg.epochs))
+        scheduler = _build_scheduler(optimizer, train_cfg, total_steps)
+
+        record = TrainingRecord(
+            adapter_id=adapter_id,
+            task_id=task.task_id,
+            seed=seed,
+            trainable_parameters=trainable_parameter_count(peft_model),
+            backbone_fingerprint_before=fingerprint_before,
+            config={
+                "lora": lora_spec.as_dict(),
+                "training": {
+                    "learning_rate": train_cfg.learning_rate,
+                    "epochs": train_cfg.epochs,
+                    "batch_size": train_cfg.batch_size,
+                    "gradient_accumulation_steps": train_cfg.gradient_accumulation_steps,
+                    "max_steps": train_cfg.max_steps,
+                    "total_steps_planned": total_steps,
+                    "scheduler": train_cfg.scheduler,
+                    "warmup_ratio": train_cfg.warmup_ratio,
+                    "weight_decay": train_cfg.weight_decay,
+                    "max_grad_norm": train_cfg.max_grad_norm,
+                    "gradient_checkpointing": train_cfg.gradient_checkpointing,
+                    "intermediate_eval_examples": train_cfg.intermediate_eval_examples,
+                    "output_loss_chunk": train_cfg.output_loss_chunk,
+                },
+                "run_mode": resolved.run_mode.value,
+                "backbone": resolved.backbone.model_id,
+                "max_input_tokens": task.max_input_tokens,
+                "max_target_tokens": task.max_target_tokens,
+            },
         )
 
-    batches_per_epoch = max(1, len(train_loader))
-    steps_per_epoch = max(1, batches_per_epoch // train_cfg.gradient_accumulation_steps)
-    total_steps = train_cfg.max_steps or max(1, int(steps_per_epoch * train_cfg.epochs))
-    scheduler = _build_scheduler(optimizer, train_cfg, total_steps)
+        peft_model.train()
+        start = time.perf_counter()
+        step = 0
+        accumulated = 0
+        best_val = math.inf
+        patience_left = train_cfg.early_stopping_patience
+        device = backbone.device
+        epoch = 0.0
+        best_delta: AdapterDelta | None = None      # early stopping returns the best checkpoint
+        best_step: int | None = None
+        stop = False
 
-    record = TrainingRecord(
-        adapter_id=adapter_id,
-        task_id=task.task_id,
-        seed=seed,
-        trainable_parameters=trainable_parameter_count(peft_model),
-        backbone_fingerprint_before=fingerprint_before,
-        config={
-            "lora": lora_spec.as_dict(),
-            "training": {
-                "learning_rate": train_cfg.learning_rate,
-                "epochs": train_cfg.epochs,
-                "batch_size": train_cfg.batch_size,
-                "gradient_accumulation_steps": train_cfg.gradient_accumulation_steps,
-                "max_steps": train_cfg.max_steps,
-                "total_steps_planned": total_steps,
-                "scheduler": train_cfg.scheduler,
-                "warmup_ratio": train_cfg.warmup_ratio,
-                "weight_decay": train_cfg.weight_decay,
-                "max_grad_norm": train_cfg.max_grad_norm,
-                "gradient_checkpointing": train_cfg.gradient_checkpointing,
-                "intermediate_eval_examples": train_cfg.intermediate_eval_examples,
-                "output_loss_chunk": train_cfg.output_loss_chunk,
-            },
-            "run_mode": resolved.run_mode.value,
-            "backbone": resolved.backbone.model_id,
-            "max_input_tokens": task.max_input_tokens,
-            "max_target_tokens": task.max_target_tokens,
-        },
-    )
+        while step < total_steps and not stop:
+            for batch in train_loader:
+                if step >= total_steps or stop:
+                    break
+                batch = batch.to(device)
+                loss = lm_loss(backbone.model, batch, chunk=train_cfg.output_loss_chunk, call=peft_model)
+                (loss / train_cfg.gradient_accumulation_steps).backward()
 
-    peft_model.train()
-    start = time.perf_counter()
-    step = 0
-    accumulated = 0
-    best_val = math.inf
-    patience_left = train_cfg.early_stopping_patience
-    device = backbone.device
-    epoch = 0.0
-
-    while step < total_steps:
-        for batch in train_loader:
-            if step >= total_steps:
-                break
-            batch = batch.to(device)
-            loss = lm_loss(backbone.model, batch, chunk=train_cfg.output_loss_chunk, call=peft_model)
-            (loss / train_cfg.gradient_accumulation_steps).backward()
-
-            record.tokens_seen += int(batch.attention_mask.sum())
-            record.examples_seen += len(batch)
-            if budget is not None:
-                budget.add_batch(tokens=int(batch.attention_mask.sum()), examples=len(batch))
-            accumulated += 1
-
-            if accumulated >= train_cfg.gradient_accumulation_steps:
-                # Invariant I4.2: verify the frozen backbone before *every* optimiser step.
-                assert_backbone_frozen(peft_model)
-                torch.nn.utils.clip_grad_norm_(params, train_cfg.max_grad_norm)
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-                accumulated = 0
-                step += 1
+                record.tokens_seen += int(batch.attention_mask.sum())
+                record.examples_seen += len(batch)
                 if budget is not None:
-                    budget.add_steps()
-                loss_value = float(loss.detach())
-                record.loss_trajectory.append({"step": step, "loss": loss_value,
-                                               "lr": scheduler.get_last_lr()[0]})
-                if on_step is not None:
-                    on_step(step, loss_value)
-                if step % train_cfg.log_every_steps == 0:
-                    log.info("[%s] step %d/%d loss=%.4f", adapter_id, step, total_steps, loss_value)
+                    budget.add_batch(tokens=int(batch.attention_mask.sum()), examples=len(batch))
+                accumulated += 1
 
-                if (
-                    val_loader is not None
-                    and train_cfg.eval_every_steps
-                    and step % train_cfg.eval_every_steps == 0
-                ):
-                    val_loss = evaluate_loss(
-                        peft_model, val_loader, device,
-                        max_batches=None if train_cfg.intermediate_eval_examples else 8,
-                    )
-                    record.validation_trajectory.append({"step": step, "val_loss": val_loss})
-                    if val_loss < best_val - 1e-6:
-                        best_val = val_loss
-                        patience_left = train_cfg.early_stopping_patience
-                    elif patience_left is not None:
-                        patience_left -= 1
-                        if patience_left <= 0:
-                            record.early_stopped = True
-                            log.info("[%s] early stopping at step %d", adapter_id, step)
-                            step = total_steps
-                            break
-        epoch += 1.0
-        if epoch > max(1.0, train_cfg.epochs) * 100:  # guards against a zero-length loader
-            break
+                if accumulated >= train_cfg.gradient_accumulation_steps:
+                    # Invariant I4.2: verify the frozen backbone before *every* optimiser step.
+                    assert_backbone_frozen(peft_model)
+                    torch.nn.utils.clip_grad_norm_(params, train_cfg.max_grad_norm)
+                    optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    accumulated = 0
+                    step += 1
+                    if budget is not None:
+                        budget.add_steps()
+                    loss_value = float(loss.detach())
+                    record.loss_trajectory.append({"step": step, "loss": loss_value,
+                                                   "lr": scheduler.get_last_lr()[0]})
+                    if on_step is not None:
+                        on_step(step, loss_value)
+                    if step % train_cfg.log_every_steps == 0:
+                        log.info("[%s] step %d/%d loss=%.4f", adapter_id, step, total_steps, loss_value)
 
-    record.steps = step
-    record.epochs_completed = step / max(1, steps_per_epoch)
-    record.wall_seconds = time.perf_counter() - start
-    record.final_train_loss = record.loss_trajectory[-1]["loss"] if record.loss_trajectory else None
-    record.best_validation_loss = None if best_val is math.inf else best_val
+                    if (
+                        val_loader is not None
+                        and train_cfg.eval_every_steps
+                        and step % train_cfg.eval_every_steps == 0
+                    ):
+                        val_loss = evaluate_loss(
+                            peft_model, val_loader, device,
+                            max_batches=None if train_cfg.intermediate_eval_examples else 8,
+                            chunk=train_cfg.output_loss_chunk, head_model=backbone.model,
+                        )
+                        record.validation_trajectory.append({"step": step, "val_loss": val_loss})
+                        if val_loss < best_val - 1e-6:
+                            best_val = val_loss
+                            patience_left = train_cfg.early_stopping_patience
+                            if patience_left is not None:
+                                best_delta = extract_delta(peft_model, adapter_id=adapter_id)
+                                best_step = step
+                        elif patience_left is not None:
+                            patience_left -= 1
+                            if patience_left <= 0:
+                                record.early_stopped = True
+                                log.info("[%s] early stopping at step %d (best step %s)", adapter_id, step,
+                                         best_step)
+                                stop = True     # leaves both loops; ``step`` keeps the steps taken
+                                break
+            epoch += 1.0
+            if epoch > max(1.0, train_cfg.epochs) * 100:  # guards against a zero-length loader
+                break
 
-    from amaun.utils.profiling import peak_memory_bytes
+        record.steps = step
+        record.epochs_completed = step / max(1, steps_per_epoch)
+        record.wall_seconds = time.perf_counter() - start
+        record.final_train_loss = record.loss_trajectory[-1]["loss"] if record.loss_trajectory else None
+        record.best_validation_loss = None if best_val is math.inf else best_val
 
-    record.peak_memory_bytes = peak_memory_bytes(device)
+        from amaun.utils.profiling import peak_memory_bytes
 
-    delta = extract_delta(peft_model, adapter_id=adapter_id)
+        record.peak_memory_bytes = peak_memory_bytes(device)
+
+        delta = extract_delta(peft_model, adapter_id=adapter_id)
+        if best_delta is not None and best_step != step:
+            # Early stopping is on: the adapter is the best validation checkpoint, not the last one.
+            delta = best_delta
+            record.config["restored_best_step"] = best_step
+    finally:
+        # Even when training raises: no gradient checkpointing and no input-gradient hook outlives
+        # this adapter on the shared backbone (code review #12, review 4).
+        if train_cfg.gradient_checkpointing and hasattr(backbone.model, "gradient_checkpointing_disable"):
+            backbone.model.gradient_checkpointing_disable()
+        remove_new_embedding_hooks(backbone.model, hooks_before)
 
     # The injection is deliberately left in place: it is shared, and the next adapter resets
     # the factors rather than re-wrapping the model.  Calling PEFT's unload() here would strip
     # the LoRA layers out of the shared backbone and invalidate every other handle to it.
-    if train_cfg.gradient_checkpointing and hasattr(backbone.model, "gradient_checkpointing_disable"):
-        backbone.model.gradient_checkpointing_disable()
-    remove_new_embedding_hooks(backbone.model, hooks_before)     # code review #12: no hook outlives its training
 
     # Invariant I1.2: the backbone must be bit-identical after training.
     assert_fingerprint_unchanged(backbone.model, fingerprint_before, phase=f"train:{adapter_id}")

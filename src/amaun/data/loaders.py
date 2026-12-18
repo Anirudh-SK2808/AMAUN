@@ -49,6 +49,9 @@ class GuardedLoader:
         self._examples: list[Example] = list(guard.get(self.split))
         if max_examples is not None:
             self._examples = self._examples[:max_examples]
+        #: Passes made so far.  A shuffled pass ``e`` uses ``plan.seed + e`` (review 4): the first pass
+        #: is the order it always was, and a second epoch no longer repeats it batch for batch.
+        self.epochs_started = 0
 
     def __len__(self) -> int:
         count = len(self._examples)
@@ -65,8 +68,9 @@ class GuardedLoader:
 
     def __iter__(self) -> Iterator[TokenizedBatch]:
         order = list(range(len(self._examples)))
+        epoch, self.epochs_started = self.epochs_started, self.epochs_started + 1
         if self.plan.shuffle:
-            random.Random(self.plan.seed).shuffle(order)
+            random.Random(self.plan.seed + epoch).shuffle(order)
         for start in range(0, len(order), self.plan.batch_size):
             chunk = order[start : start + self.plan.batch_size]
             if self.plan.drop_last and len(chunk) < self.plan.batch_size:

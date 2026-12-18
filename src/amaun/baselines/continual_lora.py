@@ -19,7 +19,8 @@ earlier branches stay frozen; they differ in how a new branch avoids interfering
 
 Everything else is Study 2's: the same data and splits, the same step budget per task as every
 AMAUN adapter (one epoch, :meth:`FullStudy._training_steps`), the same optimiser, schedule, LoRA
-rank and target modules, and the same evaluator.  Unlike AMAUN, these methods need no task identity
+rank, target modules, initialisation (``lora_a_bound``) and LoRA dropout on the branch being
+trained, and the same evaluator.  Unlike AMAUN, these methods need no task identity
 at inference (O-LoRA, InfLoRA) or route by input (SAPT); AMAUN serves each task with the adapter
 its decision assigned.  Reported in the same schema as :func:`run_stream`.
 
@@ -42,7 +43,7 @@ import torch
 import torch.nn as nn
 
 from amaun.adapters.delta import AdapterDelta, LayerDelta
-from amaun.adapters.lora import iter_lora_modules, zero_delta_
+from amaun.adapters.lora import iter_lora_modules, lora_a_bound, zero_delta_
 from amaun.data.loaders import BatchPlan, GuardedLoader
 from amaun.data.preprocess import IGNORE_INDEX
 from amaun.data.splits import SplitName, evaluator_guard, trainer_guard
@@ -54,6 +55,7 @@ from amaun.training.checkpointing import checkpointing
 from amaun.training.output_loss import lm_loss
 from amaun.training.lora_trainer import _build_scheduler
 from amaun.utils.logging import get_logger
+from amaun.utils.seed import set_all_seeds
 from amaun.utils.resources import cleanup
 
 log = get_logger("baselines.continual_lora")
@@ -86,21 +88,28 @@ def _seed(label: str) -> int:
 
 
 def _layout(study: Any) -> dict[str, tuple[torch.Size, torch.Size, float]]:
-    """(A shape, B shape, scaling) of every adapted module, from the installed LoRA."""
+    """(A shape, B shape, scaling) of a rank-``r`` branch on every adapted module.
+
+    The rank and scaling come from the LoRA spec, not from the live PEFT layers: a wider delta
+    installed for evaluation (``load_delta_into`` of a rank-2r fused adapter) leaves wider factors
+    behind, and reading them would start every later branch at 2r, 4r, ... (review 2.7)."""
+    spec = study.runner.lora_spec
     out = {}
     for key, module in iter_lora_modules(study.peft_model):
-        out[key] = (module.lora_A["default"].weight.shape, module.lora_B["default"].weight.shape,
-                    float(module.scaling["default"]))
+        d_in = module.lora_A["default"].weight.shape[1]
+        d_out = module.lora_B["default"].weight.shape[0]
+        out[key] = (torch.Size((spec.r, d_in)), torch.Size((d_out, spec.r)), float(spec.scaling))
     return out
 
 
 def lora_init(study: Any, adapter_id: str) -> AdapterDelta:
-    """PEFT's LoRA initialisation (A Kaiming-uniform, B zero), seeded by the branch id."""
+    """AMAUN's LoRA initialisation (A uniform in +-sqrt(6 / fan_in), B zero; ``lora_a_bound``),
+    seeded by the branch id, so a baseline branch starts as every AMAUN adapter does (review 2.7)."""
     generator = torch.Generator().manual_seed(_seed(adapter_id))
     layers = {}
     for key, (a_shape, b_shape, scaling) in _layout(study).items():
         a = torch.empty(a_shape)
-        bound = 1.0 / math.sqrt(a_shape[1])          # kaiming_uniform(a=sqrt(5)) bound for fan_in
+        bound = lora_a_bound(a_shape[1])
         a.uniform_(-bound, bound, generator=generator)
         layers[key] = LayerDelta(A=a, B=torch.zeros(b_shape), scaling=scaling)
     return AdapterDelta(layers=layers, adapter_id=adapter_id)
@@ -129,16 +138,13 @@ def _batches(study: Any, task_id: str, seed: int):
     task = study.tasks[task_id]
     loader = GuardedLoader(trainer_guard(study.splits[task_id]), SplitName.TRAIN, task, study.backbone.tokenizer,
                            BatchPlan(batch_size=study.runner.train_cfg.batch_size, shuffle=True, seed=seed))
-    epoch = 0
-    while True:
+    while True:                  # each pass reshuffles with seed + epoch (GuardedLoader)
         produced = False
         for batch in loader:
             produced = True
             yield batch
         if not produced:
             raise ConfigError(f"task '{task_id}' has no TRAIN batches")
-        epoch += 1
-        loader.plan = BatchPlan(batch_size=loader.plan.batch_size, shuffle=True, seed=seed + epoch)
 
 
 def _task_loss(model: nn.Module, batch: Any, train_cfg: Any, routed: "RoutedModel | None" = None) -> torch.Tensor:
@@ -159,7 +165,8 @@ def train_branch(study: Any, task_id: str, past: Sequence[AdapterDelta], init: A
                  batch_hook: Callable[[Any], None] | None = None) -> tuple[AdapterDelta, dict[str, Any]]:
     """Train one new branch with every earlier branch frozen and active (coefficient 1).
 
-    Same step budget, optimiser, schedule, clipping and batches as an AMAUN adapter of ``task_id``.
+    Same step budget, optimiser, schedule, clipping, batches and LoRA dropout (on the new branch's
+    input) as an AMAUN adapter of ``task_id``; the dropout stream is seeded by the branch id.
     """
     backbone, train_cfg = study.backbone, study.runner.train_cfg
     zero_delta_(study.peft_model)
@@ -170,8 +177,10 @@ def train_branch(study: Any, task_id: str, past: Sequence[AdapterDelta], init: A
                               alpha_learning_rate=0.0, storage="keep_components", refactorize_rank=None,
                               train_lora_params=True, freeze_source_adapters=True, steps=0,
                               lora_learning_rate=train_cfg.learning_rate)
-    state = build_fused_model(backbone.model, components, fusion_cfg)
+    state = build_fused_model(backbone.model, components, fusion_cfg,
+                              lora_dropout=float(study.runner.lora_spec.dropout))
     steps = study._training_steps(task_id)
+    set_all_seeds(study.cfg.seed + _seed(init.adapter_id) % 10_000)      # the dropout stream
     start = time.perf_counter()
     losses: list[float] = []
     try:
@@ -273,8 +282,15 @@ def max_overlap(past: Sequence[AdapterDelta], new: AdapterDelta) -> float | None
 
 def collect_inputs(study: Any, task_id: str, past: Sequence[AdapterDelta], settings: Mapping[str, Any],
                    seed: int) -> dict[str, torch.Tensor]:
-    """A sample of each adapted module's input vectors on ``task_id``'s TRAIN batches (CPU, fp32),
-    with every earlier branch active (the inputs the new branch will see)."""
+    """A uniform sample of ``activation_tokens`` attended input vectors of each adapted module on
+    ``task_id``'s first ``activation_batches`` TRAIN batches (CPU, fp32), with every branch in ``past``
+    active (the inputs the new branch will see).
+
+    The sample is drawn before the forward passes, from the batches' attention masks (the same token
+    positions for every module), so each hook keeps only its sampled rows: at most
+    ``activation_tokens`` rows per module are ever held, instead of every attended token of every
+    batch (about 133-367 GB at batch 16, review 1.1).  The mask is indexed on the activations' own
+    device."""
     tokens, n_batches = int(settings["activation_tokens"]), int(settings["activation_batches"])
     backbone = study.backbone
     zero_delta_(study.peft_model)
@@ -285,9 +301,20 @@ def collect_inputs(study: Any, task_id: str, past: Sequence[AdapterDelta], setti
                            storage="keep_components", refactorize_rank=None, train_lora_params=False,
                            freeze_source_adapters=True, steps=0, lora_learning_rate=0.0)
         state = build_fused_model(backbone.model, components, cfg)
+    generator = torch.Generator().manual_seed(seed)
+    batches = _batches(study, task_id, seed=seed)
+    drawn = [next(batches) for _ in range(n_batches)]
+    counts = [int(b.attention_mask.sum()) for b in drawn]
+    total = sum(counts)
+    chosen = (torch.randperm(total, generator=generator)[:tokens] if total > tokens
+              else torch.arange(total)).sort().values
+    per_batch, offset = [], 0
+    for count in counts:
+        inside = chosen[(chosen >= offset) & (chosen < offset + count)] - offset
+        per_batch.append(inside)
+        offset += count
     rows: dict[str, list[torch.Tensor]] = {}
     handles = []
-    generator = torch.Generator().manual_seed(seed)
 
     def base_of(key: str) -> nn.Module:
         if state is not None:
@@ -295,22 +322,25 @@ def collect_inputs(study: Any, task_id: str, past: Sequence[AdapterDelta], setti
         module = dict(iter_lora_modules(study.peft_model))[key]
         return module.base_layer
 
-    mask_holder: dict[str, torch.Tensor] = {}
+    current: dict[str, torch.Tensor] = {}
     for key, _ in iter_lora_modules(study.peft_model) if state is None else state.modules.items():
         def hook(_module, args, _out, key=key):
             x = args[0].detach()
             flat = x.reshape(-1, x.shape[-1])
-            keep = mask_holder.get("mask")
-            if keep is not None and keep.numel() == flat.shape[0]:
-                flat = flat[keep]
-            rows.setdefault(key, []).append(flat.float().cpu())
+            mask = current["mask"]
+            if mask.numel() == flat.shape[0]:
+                flat = flat[mask.to(flat.device)]
+            picked = current["picked"].to(flat.device)
+            rows.setdefault(key, []).append(flat[picked].float().cpu())
         handles.append(base_of(key).register_forward_hook(hook))
     try:
-        batches = _batches(study, task_id, seed=seed)
         with torch.no_grad():
-            for _ in range(n_batches):
-                batch = next(batches).to(backbone.device)
-                mask_holder["mask"] = batch.attention_mask.reshape(-1).bool().cpu()
+            for batch, picked in zip(drawn, per_batch):
+                if picked.numel() == 0:
+                    continue
+                batch = batch.to(backbone.device)
+                current["mask"] = batch.attention_mask.reshape(-1).bool()
+                current["picked"] = picked
                 backbone.model(input_ids=batch.input_ids, attention_mask=batch.attention_mask)
     finally:
         for handle in handles:
@@ -318,26 +348,35 @@ def collect_inputs(study: Any, task_id: str, past: Sequence[AdapterDelta], setti
         if state is not None:
             teardown_fused_model(state)
         cleanup(backbone.device)
-    out = {}
-    for key, chunks in rows.items():
-        h = torch.cat(chunks, dim=0)
-        if h.shape[0] > tokens:
-            h = h[torch.randperm(h.shape[0], generator=generator)[:tokens]]
-        out[key] = h
-    return out
+    return {key: torch.cat(chunks, dim=0) for key, chunks in rows.items()}
 
 
-def design_down_projection(h: torch.Tensor, basis: torch.Tensor | None, rank: int) -> torch.Tensor:
+def _complement(m: torch.Tensor, basis: torch.Tensor | None) -> torch.Tensor:
+    """Rows of ``m`` projected onto the orthogonal complement of ``basis``'s columns."""
+    return m if basis is None or basis.numel() == 0 else m - (m @ basis) @ basis.T
+
+
+def design_down_projection(h: torch.Tensor, basis: torch.Tensor | None, rank: int, *,
+                           generator: torch.Generator | None = None, tol: float = 1e-6) -> torch.Tensor:
     """InfLoRA's fixed ``A_t`` (rank x d_in): the top right singular vectors of the task's inputs
-    projected onto the orthogonal complement of ``basis`` (d_in x k)."""
-    projected = h if basis is None or basis.numel() == 0 else h - (h @ basis) @ basis.T
-    _, _, vh = torch.linalg.svd(projected, full_matrices=False)
-    a = vh[:rank]
-    if a.shape[0] < rank:          # fewer tokens than the rank: pad with orthogonal random rows
-        extra = torch.randn(rank - a.shape[0], h.shape[1])
-        a = torch.cat([a, extra], dim=0)
-        a, _ = torch.linalg.qr(a.T)
-        a = a.T[:rank]
+    projected onto the orthogonal complement of ``basis`` (d_in x k), so ``A_t @ basis = 0``.
+
+    Only singular vectors with a non-negligible singular value are taken: when the projected inputs
+    have rank below ``rank`` (a basis near ``max_basis_fraction``, few tokens), the SVD's remaining
+    vectors are arbitrary and can lie inside ``span(basis)`` (review 2.6).  The missing rows are
+    seeded random directions projected onto the complement and orthonormalised against the rows
+    already chosen."""
+    projected = _complement(h, basis)
+    _, s, vh = torch.linalg.svd(projected, full_matrices=False)
+    top = float(s.max()) if s.numel() else 0.0
+    keep = int((s > tol * top).sum()) if top > 0 else 0
+    a = vh[: min(rank, keep)]
+    if a.shape[0] < rank:
+        extra = _complement(torch.randn(rank - a.shape[0], h.shape[1], generator=generator, dtype=h.dtype), basis)
+        if a.shape[0]:
+            extra = extra - (extra @ a.T) @ a
+        q, _ = torch.linalg.qr(torch.cat([a, extra], dim=0).T)
+        a = _complement(q.T[:rank], basis)       # numerical clean-up: every row in the complement
     return a.contiguous()
 
 
@@ -347,7 +386,7 @@ def update_basis(h: torch.Tensor, basis: torch.Tensor | None, threshold: float, 
     if total == 0.0:
         return basis if basis is not None else torch.zeros(h.shape[1], 0)
     captured = 0.0 if basis is None or basis.numel() == 0 else float((h @ basis).pow(2).sum())
-    residual = h if basis is None or basis.numel() == 0 else h - (h @ basis) @ basis.T
+    residual = _complement(h, basis)
     _, s, vh = torch.linalg.svd(residual, full_matrices=False)
     k, energy = 0, captured
     while k < s.numel() and energy / total < threshold:
@@ -367,13 +406,19 @@ def inflora_branch(study: Any, task_id: str, past: Sequence[AdapterDelta], branc
     inputs = collect_inputs(study, task_id, past, settings, seed)
     template = lora_init(study, branch_id)
     layers = {}
-    for key, layer in template.items():
-        a = design_down_projection(inputs[key], bases.get(key), layer.A.shape[0]).to(layer.A.dtype)
+    for position, (key, layer) in enumerate(template.items()):
+        generator = torch.Generator().manual_seed(seed * 1_000 + position)
+        a = design_down_projection(inputs[key], bases.get(key), layer.A.shape[0],
+                                   generator=generator).to(layer.A.dtype)
         layers[key] = LayerDelta(A=a, B=torch.zeros_like(layer.B), scaling=layer.scaling)
     init = AdapterDelta(layers=layers, adapter_id=branch_id)
+    del inputs
     trained, record = train_branch(study, task_id, past, init, train_a=False)
+    # GPM after the task, from the inputs the model sees once branch t is learned (InfLoRA and GPM
+    # update the subspace after training; deeper layers' inputs shift with the new branch active).
+    after = collect_inputs(study, task_id, list(past) + [trained], settings, seed)
     max_fraction = float(settings["max_basis_fraction"])
-    for key, h in inputs.items():
+    for key, h in after.items():
         bases[key] = update_basis(h, bases.get(key), float(settings["energy_threshold"]),
                                   max_dims=int(max_fraction * h.shape[1]))
     record["basis_dims"] = {"mean": sum(b.shape[1] for b in bases.values()) / max(1, len(bases)),
@@ -403,10 +448,16 @@ class Router(nn.Module):
         generator = torch.Generator().manual_seed(seed)
         self.keys.append(nn.Parameter(torch.randn(self.key_dim, generator=generator) / math.sqrt(self.key_dim)))
 
-    def weights_for(self, pooled: torch.Tensor) -> torch.Tensor:
+    def logits_for(self, pooled: torch.Tensor) -> torch.Tensor:
         keys = torch.stack(list(self.keys), dim=0).to(pooled.device)
         query = pooled.float() @ self.query.to(pooled.device)
-        return torch.softmax(query @ keys.T / math.sqrt(self.key_dim), dim=-1)
+        return query @ keys.T / math.sqrt(self.key_dim)
+
+    def weights_for(self, pooled: torch.Tensor) -> torch.Tensor:
+        return torch.softmax(self.logits_for(pooled), dim=-1)
+
+    def log_weights_for(self, pooled: torch.Tensor) -> torch.Tensor:
+        return torch.log_softmax(self.logits_for(pooled), dim=-1)
 
 
 def pooled_prompt(embedding: nn.Module, input_ids: torch.Tensor, attention_mask: torch.Tensor | None,
@@ -434,9 +485,10 @@ class RoutedLoRALinear(FusedLoRALinear):
     """FusedLoRALinear whose coefficients are per example, read from a shared :class:`Router`."""
 
     def __init__(self, base: nn.Module, components: Sequence[LayerDelta], router: Router, *,
-                 trainable_component_indices: Sequence[int] = ()) -> None:
+                 trainable_component_indices: Sequence[int] = (), lora_dropout: float = 0.0) -> None:
         super().__init__(base, components, parameterisation="free",
-                         trainable_component_indices=trainable_component_indices, init_value=1.0)
+                         trainable_component_indices=trainable_component_indices, init_value=1.0,
+                         lora_dropout=lora_dropout)
         self.fusion_logit.requires_grad_(False)
         object.__setattr__(self, "router", router)
 
@@ -447,10 +499,11 @@ class RoutedLoRALinear(FusedLoRALinear):
             raise RuntimeError("SAPT router weights were not set for this batch")
         work_dtype = self.component_A(0).dtype
         x_work = x.to(work_dtype)
+        inputs = self.component_inputs(x_work)
         delta = None
         for index in range(self.num_components):
             w = weights[:, index].to(work_dtype).view(-1, *([1] * (x_work.dim() - 1)))
-            inner = torch.nn.functional.linear(x_work, self.component_A(index)) * (w * self.scalings[index])
+            inner = torch.nn.functional.linear(inputs(index), self.component_A(index)) * (w * self.scalings[index])
             term = torch.nn.functional.linear(inner, self.component_B(index))
             delta = term if delta is None else delta + term
         return out + delta.to(out.dtype)
@@ -468,7 +521,9 @@ class RoutedModel:
     """Install routed modules on the backbone; behaves like the model for the evaluator: a call or
     ``generate`` first sets the router's weights from the batch's prompt tokens."""
 
-    def __init__(self, study: Any, blocks: Sequence[AdapterDelta], router: Router, *, trainable_last: bool) -> None:
+    def __init__(self, study: Any, blocks: Sequence[AdapterDelta], router: Router, *, trainable_last: bool,
+                 lora_dropout: float = 0.0) -> None:
+        """``lora_dropout`` applies to the trainable (last) block's input in training mode."""
         self.study, self.router = study, router
         self.model = study.backbone.model
         self.embedding = self.model.get_input_embeddings()
@@ -480,7 +535,8 @@ class RoutedModel:
             current = getattr(parent, attribute)
             base_layer = getattr(current, "base_layer", current)
             module = RoutedLoRALinear(base_layer, [b.layers[key] for b in blocks], router,
-                                      trainable_component_indices=(last,) if trainable_last else ())
+                                      trainable_component_indices=(last,) if trainable_last else (),
+                                      lora_dropout=float(lora_dropout) if trainable_last else 0.0)
             setattr(parent, attribute, module)
             self.modules[key], self.replaced[key] = module, current
 
@@ -569,9 +625,14 @@ def sapt_reflect(study: Any, routed: RoutedModel, memory: Mapping[str, Any], set
         optimizer.zero_grad(set_to_none=True)
         loss = None
         for p, target in zip(pooled, targets):
-            weights = router.weights_for(p)[:, : target.shape[1]]
-            weights = weights / weights.sum(-1, keepdim=True)
-            term = torch.nn.functional.kl_div(weights.clamp_min(1e-9).log(), target, reduction="batchmean")
+            # KL to the recorded weights over *every* current key: the target is zero on the keys
+            # added since (review 2.1).  Slicing to the old keys and renormalising made the loss
+            # blind to mass taken by new keys (identically 0 for the first task) and 0/0 = NaN once
+            # the old keys' mass underflowed; log_softmax keeps the log-weights finite.
+            log_weights = router.log_weights_for(p)
+            padded = torch.zeros_like(log_weights)
+            padded[:, : target.shape[1]] = target.to(log_weights.dtype)
+            term = torch.nn.functional.kl_div(log_weights, padded, reduction="batchmean")
             loss = term if loss is None else loss + term
         loss.backward()
         optimizer.step()
@@ -591,7 +652,12 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
     root = Path(study.tracker.paths.adapters) / "_baselines" / name
     root.mkdir(parents=True, exist_ok=True)
     branches = [AdapterDelta.load(path) for path in state["branches"]]
-    bases: dict[str, torch.Tensor] = torch.load(root / "bases.pt") if (root / "bases.pt").exists() else {}
+    # Method state (InfLoRA's bases, SAPT's router and memory) is written to a file per step and
+    # named in the step's checkpoint unit, so the unit stays the one commit point (review 1.4): a
+    # run stopped after the file but before the unit resumes from the previous step's file, never
+    # from a state that already includes the step it is about to redo.
+    bases: dict[str, torch.Tensor] = (torch.load(state["bases"], map_location="cpu", weights_only=False)
+                                      if state.get("bases") else {})
     router: Router | None = None
     memory: dict[str, Any] = {}
     if method == "sapt":
@@ -599,8 +665,8 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
         router = Router(hidden, int(settings["key_dim"]), seed=_seed(name))
         for task in order[: len(branches)]:
             router.add_task(seed=_seed(f"{name}:{task}"))
-        if (root / "sapt.pt").exists():
-            saved = torch.load(root / "sapt.pt")
+        if state.get("sapt"):
+            saved = torch.load(state["sapt"], map_location="cpu", weights_only=False)
             router.load_state_dict(saved["router"])
             memory = saved["memory"]
         router.to(study.backbone.device)
@@ -623,11 +689,13 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
     for index in range(state["step"], len(order)):
         task_id = order[index]
         branch_id = f"{name}-{index:02d}-{task_id}"[:120]
+        method_file: tuple[str, Path] | None = None
         if method == "olora":
             trained, record = olora_branch(study, task_id, branches, branch_id, settings)
         elif method == "inflora":
             trained, record = inflora_branch(study, task_id, branches, branch_id, settings, bases)
-            torch.save(bases, root / "bases.pt")
+            method_file = ("bases", root / f"bases-after-{index:02d}.pt")
+            torch.save(bases, method_file[1])
         else:
             router.add_task(seed=_seed(f"{name}:{task_id}"))
             router.to(study.backbone.device)
@@ -635,7 +703,8 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
             # Pseudo-inputs come from the plain frozen backbone, so they are generated before the
             # routed modules are installed.
             texts = pseudo_inputs(study, task_id, settings, seed=_seed(branch_id))
-            routed = RoutedModel(study, branches + [init], router, trainable_last=True)
+            routed = RoutedModel(study, branches + [init], router, trainable_last=True,
+                                 lora_dropout=float(study.runner.lora_spec.dropout))   # as every AMAUN adapter
             last = len(branches)
             try:
                 params = [routed.modules[k].component_A(last) for k in routed.modules] + \
@@ -649,7 +718,8 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
                                                        settings)
             finally:
                 routed.teardown()
-            torch.save({"router": router.state_dict(), "memory": memory}, root / "sapt.pt")
+            method_file = ("sapt", root / f"sapt-after-{index:02d}.pt")
+            torch.save({"router": router.state_dict(), "memory": memory}, method_file[1])
         path = root / f"{index:02d}-{task_id}.pt"
         trained.save(path)
         branches.append(trained)
@@ -657,21 +727,30 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
         state["records"][task_id] = record
         state["arrival"][task_id] = evaluate(task_id, f"{name}:{task_id}:arrival")
         state["step"] = index + 1
+        previous = state.get(method_file[0]) if method_file else None
+        if method_file:
+            state[method_file[0]] = str(method_file[1])
         study.ckpt.save_unit(state_key, state, elapsed=study._elapsed())
+        if previous and previous != state.get(method_file[0]):
+            Path(previous).unlink(missing_ok=True)       # superseded by the step just committed
 
     final = {t: evaluate(t, f"{name}:{t}:final") for t in order}
-    from amaun.continual.sequential_stream import stream_forgetting
+    from amaun.continual.sequential_stream import stream_forgetting, stream_scale
     forgetting = {t: stream_forgetting(study, name, t, state["arrival"][t], final[t]) for t in order}
     branch_bytes = sum(b.storage_bytes() for b in branches)
     router_bytes = sum(p.numel() * 4 for p in router.parameters()) if router is not None else 0
+    # InfLoRA must keep its GPM bases to learn the next task: part of what the method stores (review 5).
+    basis_bytes = sum(b.numel() * b.element_size() for b in bases.values())
     return {
         "method": method, "policy": method, "cap": None, "order": list(order), "settings": settings,
         "arrival_scores": state["arrival"], "final_scores": final, "forgetting": forgetting,
         "mean_final_score": sum(final.values()) / len(final),
         "decision_counts": {"CREATE": len(order)},
         "final_repository_size": len(branches),
-        "final_repository_bytes": branch_bytes + router_bytes,
+        "final_repository_bytes": branch_bytes + router_bytes + basis_bytes,
+        "repository_bytes_split": {"branches": branch_bytes, "router": router_bytes, "gpm_bases": basis_bytes},
         "training_seconds": sum(r.get("wall_seconds", 0.0) for r in state["records"].values()),
+        **stream_scale(study, name, order),
         "records": state["records"],
         "inference": ("all branches summed; no task identity" if method in ("olora", "inflora")
                       else "blocks mixed per input by the router; no task identity"),
@@ -693,6 +772,7 @@ def _sapt_train(study: Any, task_id: str, routed: RoutedModel, block_params: Seq
                                   weight_decay=train_cfg.weight_decay)
     scheduler = _build_scheduler(optimizer, train_cfg, steps)
     batches = _batches(study, task_id, seed=study.cfg.seed + _seed(branch_id) % 10_000)
+    set_all_seeds(study.cfg.seed + _seed(branch_id) % 10_000)      # the dropout stream (review 2.7)
     start, losses = time.perf_counter(), []
     backbone.model.train()
     with checkpointing(backbone.model, train_cfg.gradient_checkpointing):         # D-034

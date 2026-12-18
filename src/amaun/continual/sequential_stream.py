@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -110,6 +111,48 @@ def stream_forgetting(study: Any, name: str, task_id: str, arrival: float, final
     return criteria.relative_drop(arrival, final)
 
 
+def _trained_adapter(policy: str, decision: Mapping[str, Any], executed: str) -> bool:
+    """Whether the policy trains a task adapter for this step (R3-7).
+
+    Pre-training REUSE (amaun_v2 step 1), Study 1 probe-only REUSE/BACKBONE (step 1), and
+    always_separate falling back to BACKBONE at the cap incur zero task-adapter training.
+    amaun_v2 BACKBONE (step 2) and post-training FUSE/CREATE/COMPRESS do train the adapter."""
+    if "temp_trained" in decision:
+        return bool(decision["temp_trained"])
+    if policy == "always_separate":
+        return executed.partition(":")[0] == criteria.CREATE
+    if policy == "compress_val":
+        return True
+    if decision.get("step") == 1:
+        return False
+    chosen = (decision.get("option") or decision.get("chosen") or "").partition(":")[0]
+    if policy == "amaun_v2":
+        return chosen != "REUSE"
+    if policy in ("amaun", "amaun_v0"):
+        return chosen not in ("REUSE", criteria.BACKBONE)
+    return executed.partition(":")[0] in (criteria.CREATE, "FUSE", criteria.COMPRESS)
+
+
+def _training_seconds(study: Any, task_id: str) -> float | None:
+    """Wall seconds of the training of ``task_id``'s adapter (R2: Phase 1's seed or Phase 5's)."""
+    seed_id = study.seed_by_task.get(task_id)
+    if seed_id is not None:
+        record = study.ckpt.unit(f"P1:adapter:{seed_id}") or {}
+        return record.get("wall_seconds")
+    return (study._temp(task_id)["record"] or {}).get("wall_seconds")
+
+
+def stream_scale(study: Any, name: str, order: Sequence[str]) -> dict[str, Any]:
+    """What the report needs to put each task's scores on one scale (review 2.3): the primary metric
+    of every task, and for an interval-scale metric its zero-shot TEST score on the stream's engine
+    (the same cached measurement :func:`stream_forgetting` uses)."""
+    metrics = {t: study.tasks[t].primary_score for t in order}
+    zero_shot = {t: study._measure(None, t, split=SplitName.TEST, n=study._examples("test", t),
+                                   label=f"stream:{name}:{t}:zero_shot", engine=study.stream_test_engine)["primary_score"]
+                 for t, metric in metrics.items() if metric in criteria.INTERVAL_SCALE_METRICS}
+    return {"primary_metrics": metrics, "zero_shot_scores": zero_shot}
+
+
 def compressed_id(name: str, index: int) -> str:
     """The id of the adapter a stream's compression at step ``index`` produces: one compression per
     step, and no '+', so a later ``COMPRESS:keep+merged`` naming it stays parseable (code review #1)."""
@@ -180,6 +223,7 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
         entries = [_materialise(study, item) for item in state["entries"]]
         own_delta, own_entry = task_adapter(study, task_id)
         at_cap = cap is not None and len(entries) >= cap
+        decision_started = time.perf_counter()
         if policy == "always_separate" or not entries or (policy == "compress_val" and not at_cap):
             decision = {"option": criteria.CREATE,
                         "reason": "repository empty" if not entries else f"policy {policy}: create"}
@@ -201,6 +245,10 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
                             decision["at_cap_option"], decision["at_cap"] = capped["option"], capped
             finally:
                 study.runner.repository = seeds
+        # None when nothing was decided (an empty repository, always_separate, compress_val below its cap).
+        decision_seconds = (time.perf_counter() - decision_started
+                            if entries and policy != "always_separate" and not (policy == "compress_val" and not at_cap)
+                            else None)
         prebuilt = decision.pop("prebuilt", None)     # compress_val's measured fusion of its choice
         if at_cap and decision.get("at_cap_option") and decision["option"].partition(":")[0] == criteria.CREATE:
             executed = decision["at_cap_option"]
@@ -211,6 +259,7 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
         outcome, _, target = executed.partition(":")
         changed: list[str] = []
         compression: dict[str, Any] | None = None
+        merge_seconds = 0.0
         if outcome == criteria.COMPRESS:
             keep_id, merged_id = compress_pair(target, [i["adapter_id"] for i in state["entries"]])
             keep_item = next(i for i in state["entries"] if i["adapter_id"] == keep_id)
@@ -218,9 +267,11 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
             keep = next(e for e in entries if e.adapter_id == keep_id)
             merged = next(e for e in entries if e.adapter_id == merged_id)
             fused_id = compressed_id(name, index)
-            # j's first task supplies the CE term; KD protects i's tasks (Algorithm 2 with j as "new").
+            # j's first task supplies the CE term (D-032); KD protects i's tasks with i as the teacher
+            # and j's other tasks with j as theirs (Algorithm 2 with j as "new"; review 2.5).
             fused, fusion = _reuse(prebuilt, executed, fused_id) or study._fuse_with(
-                study.selected, keep, merged.delta, merged.metadata.tasks_served[0], fused_id)
+                study.selected, keep, merged.delta, merged.metadata.tasks_served[0], fused_id,
+                new_protected=merged.metadata.tasks_served[1:])
             path = stream_dir / fused_id / "delta.pt"
             fused.save(path)
             changed = [t for t, a in state["serving"].items() if a in (keep_id, merged_id)]
@@ -238,9 +289,11 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
             state["entries"].append({"adapter_id": own_entry.adapter_id, "source": f"task:{task_id}",
                                      "tasks_served": [task_id]})
             state["serving"][task_id] = own_entry.adapter_id
-            compression = {"step": index, "arriving_task": task_id, "kept": keep_id, "merged": merged_id,
-                           "fused_adapter": fused_id, "affected_tasks": list(changed),
+            compression = {"step": index, "kind": criteria.COMPRESS, "arriving_task": task_id, "kept": keep_id,
+                           "merged": merged_id, "fused_adapter": fused_id, "affected_tasks": list(changed),
                            "fusion_wall_seconds": fusion["wall_seconds"]}
+            state["fusion_seconds"] = state.get("fusion_seconds", 0.0) + float(fusion["wall_seconds"])
+            merge_seconds = float(fusion["wall_seconds"])
             del fused
             cleanup(study.backbone.device)
         elif outcome == criteria.CREATE:
@@ -272,6 +325,14 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
                                                                              "alpha_summary")}}
             for t in changed + [task_id]:
                 state["serving"][t] = fused_id
+            state["fusion_seconds"] = state.get("fusion_seconds", 0.0) + float(fusion["wall_seconds"])
+            merge_seconds = float(fusion["wall_seconds"])
+            if at_cap:
+                # A FUSE taken at the cap is a compression event too (it keeps the repository at the
+                # cap): its affected tasks are logged right after it and at the end (R3-6, R3-9).
+                compression = {"step": index, "kind": "FUSE", "arriving_task": task_id, "kept": target,
+                               "merged": task_id, "fused_adapter": fused_id, "affected_tasks": list(changed),
+                               "fusion_wall_seconds": fusion["wall_seconds"]}
             del fused
             cleanup(study.backbone.device)
         entries = [_materialise(study, item) for item in state["entries"]]
@@ -279,17 +340,20 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
         scores_now = {t: evaluate(t, entries) for t in to_evaluate}
         state["arrival"][task_id] = scores_now[task_id]
         if compression is not None:
+            compression["arriving_task_score"] = scores_now[task_id]
             compression["scores_after"] = {t: scores_now[t] for t in compression["affected_tasks"]}
             compression["scores_before"] = {t: state["trajectory_scores"].get(t) for t in compression["affected_tasks"]} \
                 if "trajectory_scores" in state else {}
             state["compressions"].append(compression)
         state.setdefault("trajectory_scores", {}).update(scores_now)
         state["decisions"][task_id] = {"chosen": decision["option"], "executed": executed,
-                                       "reason": decision.get("reason"), "fallback": decision.get("fallback")}
+                                       "reason": decision.get("reason"), "fallback": decision.get("fallback"),
+                                       "trained_adapter": _trained_adapter(policy, decision, executed)}
         state["trajectory"].append({
             "step": index, "task_id": task_id, "chosen": decision["option"], "executed": executed,
             "repository_size": len(entries), "repository_bytes": sum(e.delta.storage_bytes() for e in entries),
             "reevaluated": to_evaluate, "scores": scores_now,
+            "decision_seconds": decision_seconds, "merge_seconds": merge_seconds,
         })
         state["step"] = index + 1
         study.ckpt.save_unit(state_key, state, elapsed=study._elapsed())
@@ -298,6 +362,16 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
     entries = [_materialise(study, item) for item in state["entries"]]
     final = {t: evaluate(t, entries) for t in order}
     forgetting = {t: stream_forgetting(study, name, t, state["arrival"][t], final[t]) for t in order}
+    # R3-7: the training this stream's decisions actually cost -- only steps where the policy trains
+    # a task adapter (e.g. amaun_v2's pre-training REUSE and always_separate's capped BACKBONE pay
+    # 0.0; amaun_v2's post-training BACKBONE pays its temporary adapter) plus the stream's merges.
+    adapter_seconds = {
+        t: (_training_seconds(study, t)
+            if state["decisions"][t].get("trained_adapter", _trained_adapter(policy, state["decisions"][t],
+                                                                             state["decisions"][t]["executed"]))
+            else 0.0)
+        for t in order
+    }
     compressions = [{**event, "scores_at_end": {t: final[t] for t in event["affected_tasks"]}}
                     for event in state.get("compressions", [])]
     counts: dict[str, int] = {}
@@ -316,6 +390,11 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
         "final_repository_bytes": sum(e.delta.storage_bytes() for e in entries),
         "reevaluation": "naive (every task every step)" if naive else "R3 (new + changed tasks, then all at the end)",
         "test_scoring": study.scoring_label(study.stream_test_engine),
+        "training_seconds": (sum(v for v in adapter_seconds.values() if v is not None)
+                             + float(state.get("fusion_seconds", 0.0))),
+        "training_seconds_split": {"task_adapters": adapter_seconds,
+                                   "merges": float(state.get("fusion_seconds", 0.0))},
+        **stream_scale(study, name, order),
         **({"compression_events": compressions} if compressions else {}),
         # Steps before ``fork_step`` are the uncapped stream's own (the cap had not bound); their
         # decisions are logged under that stream's name.

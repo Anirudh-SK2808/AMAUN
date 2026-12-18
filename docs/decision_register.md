@@ -1137,7 +1137,8 @@ Code: `src/amaun/analysis/study2_report.py`, `scripts/report_study2.py` (FR-SR.1
 7. **Fallback disclosure.** A seed that ran under the registered FUSE fallback is flagged, and FUSE
    shares are computed on measured options only.
 
-Rule 4's seed threshold is amended by D-034 (backbones registered with one seed).
+Rule 4's seed threshold is amended by D-034 (backbones registered with one seed). Rules 4-6 are
+amended by D-037 (interval-scale quality scale, backbone-balanced pooled row, task-clustered federated bootstrap).
 
 ---
 
@@ -1393,6 +1394,128 @@ reported. The effect is noise in two features, the same for every candidate, so 
 option; if anything it weakens AMAUN's decisions, not the baselines' (which use no features). Both
 studies must describe it as computed on 2 probe examples.
 
+## D-037 — Second code review fixes before launch; reporting protocol amended (amends D-033, D-034)
+
+**Status:** `RESOLVED` 2026-12-18 — the authors asked for every item of a second external review of
+`228db6d` (pasted in the session, not saved in the repository) to be fixed, and decided its four
+judgement calls (below). Each claim was checked against the code first. No Study 2 run or TEST
+read had happened. Tests: `tests/test_review_2026_12_18.py` (38).
+
+**Decided by the authors (2026-12-18).**
+1. *Arm parity goes towards AMAUN* (review 2.7): the O-LoRA, InfLoRA and SAPT branches now start from
+   AMAUN's initialisation (A uniform in ±√(6/fan_in), `lora.lora_a_bound`; it is Kaiming with a = 0, not
+   the a = √5 an old comment claimed, so 2.45× PEFT's bound) and train with the LoRA spec's dropout (0.05)
+   on the new branch's input, as every AMAUN adapter does. AMAUN is unchanged, so Study 2's AMAUN is Study
+   1's: fusion keeps AdamW's default weight decay 0.01 (now written out, `FusionConfig.weight_decay`), and
+   the shared scheduler keeps LR 0 on step 0 for every arm (documented in `_build_scheduler`).
+2. *The divergence probe stays on 2 examples* (review 4): D-036 stands.
+3. *COMPRESS of an already-fused adapter* (review 2.5): the tasks `merged` already serves get KD with
+   `merged` as their teacher (`_fuse_with(new_protected=...)`, `run_fusion_kd(extra_teachers=...)`; the
+   retention budget is spread over every protected task). The single CE task and the pair direction stay
+   as D-032 registered them (D-035).
+4. *Reporting protocol amended* (review 3.5), before any result: see "Statistics" below.
+
+**Would have broken the run.**
+- **1.1 InfLoRA input collection.** The boolean attention mask was moved to the CPU while the activations
+  were on the GPU (a cross-device index error on any GPU run), and every attended token of 8 batches was
+  buffered in fp32 before subsampling (about 133 GB on Qwen2.5-1.5B, 367 GB on Ministral 3 8B at batch 16).
+  `collect_inputs` now draws the uniform sample of `activation_tokens` positions from the batches' masks
+  first, so each hook keeps only its sampled rows, indexed on the activations' device.
+- **1.2 Launcher.** `command()` re-read the job's status after the launcher had written its own lock, saw
+  `running`, and dropped `--resume`: every resumed job would refuse its checkpoint. The status is now
+  taken before the lock. The lock is removed in `finally`; a server whose API process died while its
+  engine workers live is still found (process group) and stopped; the snapshot path is compared resolved;
+  a federated phase whose settings failed is not `done`, and `run_federated_study2.py` exits 1 then.
+- **1.3 vLLM exports.** Concurrent jobs shared `results/vllm_adapters/<content name>`: one job's LRU clean-up
+  could delete another's export mid-load (the zero delta of every timing probe has the same name). Each
+  client now exports into its own directory, removed at exit, and adopts the adapters a reused server
+  already holds (`sync_loaded`).
+- **1.4 Baseline resume.** InfLoRA's `bases.pt` and SAPT's `sapt.pt` were overwritten before the step's
+  checkpoint unit: a stop during the arrival evaluation resumed SAPT with one router key too many (crash)
+  and InfLoRA with the redone task already in its basis. Each step now writes its own file, named in the
+  unit (the commit point); loads use `map_location="cpu"`.
+- **1.5 Full-vocabulary logits.** The trainer's intermediate validation loss (every 125 steps) and the
+  evaluator's teacher-forced loss built `[16, T, 262 144]` logits on Gemma 4 beside the vLLM server. Both
+  now follow `training.output_loss_chunk` in Study 2 (Study 1 unchanged), and the preflight gains an
+  `eval_loss_step` check.
+
+**Methodology.**
+- **2.1 SAPT reflection** sliced the router to the old keys and renormalised: identically 0 for the first
+  task, blind to mass taken by new keys, and 0/0 = NaN once the old mass underflowed. KL is now taken over
+  every current key against the recorded weights zero-padded, from `log_softmax`.
+- **2.2 Federated arms** differed in more than the arm: the arm was in the seed of every client's task order
+  and of every locally trained adapter, so `gated`, `fedavg_lora` and `none` saw different orders and
+  initialisations. Both now derive from `setting_key(n_clients, alpha)`. A REUSE no longer changes an
+  adapter's compatibility key or FedAvg weight: rounds use the tasks it was trained or fused on
+  (`trained_on`; `grouping_value` prefers the update's `task_ids`).
+- **2.3 ELI5 (interval scale)** — D-036 missed two rules and the report: `amaun_v2`'s BACKBONE step and the
+  cap rule's BACKBONE shortfall now use the gain over the backbone's score on the same SUPPORT examples (the
+  temporary adapter is CREATE there; BACKBONE wins only when the adapter gains nothing, which is Phase 5's
+  acceptability for BACKBONE); `cap_aware_choice` read a shortfall of 0 for any temporary score ≤ 0, so
+  BACKBONE always won at the cap on ELI5. The report's scales are in "Statistics". Study 1's `amaun_order`,
+  `backbone_suffices` and `probe_rule` keep D-027's sign-safe bar (they compare with stored adapters, not
+  CREATE: D-027 decided this explicitly).
+- **2.4 B2/B3 leakage.** The reanalysis rebuilt supervision examples with the first host task only, so a
+  both-roles fold kept fused hosts serving the held-out task second (D-035's #5, in the reanalysis); B3
+  also ignored the second task and selected its ridge λ by new-task inner CV. Both fixed.
+- **2.6 InfLoRA's A_t** could take SVD vectors with zero singular value, which may lie inside the old
+  subspace (measured: max |A_t·basis| = 0.495), and padded with unseeded, unprojected random rows. Only
+  non-negligible singular vectors are taken; the rest are seeded and projected onto the complement. The GPM
+  basis is updated from the inputs seen after the task is learned (a second collection pass), as GPM does.
+- **2.7 Rank pollution.** `_layout` read the rank from the live PEFT layers, which a rank-2r evaluation
+  leaves wider: later branches started at 2r (and with unmerged evaluation, 4r, ...). It now reads the spec.
+
+**Statistics — D-033 amended (before any Study 2 result).**
+- **Interval-scale quality** (rules 4, 6): for an interval-scale metric the per-pair quality is in units of
+  CREATE's *gain over zero-shot* (`reanalysis.task_scale`; the BACKBONE option's TEST score in Phase 5, the
+  zero-shot TEST score on the stream's engine in Phase 6), so δ = 0.02 is 2 % of the gain, as in D-027.
+  Dividing by |CREATE| near 0 magnified ELI5 10-100× in every pooled mean.
+- **Pooled row** (rule 5): backbones weighted equally (bootstrap stratified by backbone), and D-034's rule
+  that the pooled row keeps the 3-seed threshold is applied per backbone: Qwen's three seeds no longer lift
+  the gate for the one-seed backbones. Under the registration the pooled row is therefore refused (it is
+  secondary; no claim rests on it).
+- **Federated** (rule 6): pairs are resampled by task (each task's one shared TEST set, with all its clients
+  and seeds), not as up to 104 independent (client·task, seed) pairs.
+- **B5** (reanalysis): tasks weighted equally (a 150-example long task as much as a 300-example short one),
+  and the "within fixed tasks" interval resamples examples within each task (it resampled the flat list).
+- A NaN difference is refused (it read as significant at p = 1/(B+1)).
+
+**Reporting.** Aborted or unfinished runs (no Phase 7) are excluded and do not vote on the design;
+per-phase hours and failures cover every session of a resumed run (`phase_seconds`, failures of finished
+phases persisted); every stream reports `training_seconds` (each task's adapter + the stream's merges);
+`compression_events` include a FUSE taken at the cap and are rendered (retention right after and at the
+end, R3-6/R3-9); the utility table reports the nested both-roles accuracy (unbiased) beside the selected
+model's OOF accuracy; B4 judges replayed decisions with Phase 5's own rule (cost basis, `temp_trained`
+charge; unmeasured FUSE is undecidable, not wrong); B6 adds decision, merge and baseline-branch costs; B7
+takes the dedicated adapters' TEST scores from the stream's own engine (D-032) or refuses; InfLoRA's GPM
+bases count in its stored bytes. `analyze_study.py` uses the run's seed and backbone and exits 1 when an
+analysis fails. The run scripts check the registration, the reportable-run gate (now enforced for Study 2:
+a dirty git tree refuses an `actual` run unless `experiment.allow_dirty_git`) and the checkpoint *before*
+writing anything; a resumed session keeps the first session's `config_used.json`, `provenance.json` and
+`data.json` (refusing changed splits) and appends its provenance to `provenance_sessions.jsonl`.
+
+**Smaller.** `boolq` left `related_groups` (it is registered `unrelated`); `utility.reuse_gate.probe_examples`
+equals the probes' 64; the dummy tier's federated seeds are unrestricted; snapshot keys include `data.seed`
+when it is not the legacy 1234 (existing keys unchanged); the backbone cache key includes the name,
+revision, dummy architecture, quantisation and dtype; `MergedWeights` refuses deltas it cannot merge
+(stray or no shared modules, quantised bases) and restores after a failed merge; early stopping returns
+the best checkpoint and the steps taken; the trainer cleans up in `finally`; zero-token KD and chunked
+losses stay on the graph; `kd.top_p_truncation` (never implemented) is refused; forgetting ignores rows
+before a task was learned; a second epoch reshuffles (the first pass is unchanged, so every 1-epoch run
+is); `validate_vllm_scoring.py` scores longform with BERTScore and keys `--resume` parts by backbone,
+revision and adapter content; `verify_tasks.py` lists billsum and fewnerd. **Feature measurements
+(Study 2 differs from Study 1 here, to be stated):** the latency probe synchronises the device; the SVD
+features take the first 32 modules in numeric layer order (lexicographic order took layers 0, 1, 10-12)
+and zero-pad the shorter spectrum of unequal-rank pairs.
+
+**Not changed.** The divergence probe (D-036). The gradient features' gauge dependence and their `None`
+for unequal ranks: idea.md S4.3 defines them on each adapter's own LoRA parameters, which have no common
+basis or size across ranks; a gauge-invariant version would redefine the feature (stated as a
+limitation). `compress_val`'s pair direction (D-032, D-035). **Open for day one:** irony (2 862 rows) and
+GSM8K (7 473) use their whole training pools with zero slack, so one duplicate or train/TEST overlap
+aborts `build_splits`; run `scripts/run_study2.py --prepare-only` on the run host before launch (not run
+here: it downloads the datasets).
+
 ## Summary
 
 | ID | Topic | Status | Blocks |
@@ -1433,3 +1556,4 @@ studies must describe it as computed on 2 probe examples.
 | D-034 | Study 2 reduced to the review's points: seeds per backbone (Qwen 3, Gemma and Ministral 1), adversarial orders on Qwen only, baselines on the random order, 4 stream policies, K = 10, federated seed 1234; memory rule: gradient checkpointing and the output loss in chunks | RESOLVED 2026-12-17 (decided by the authors; memory rule's second part 2026-12-18) | — |
 | D-035 | Code review fixes before launch: gradient-probe memory, re-compression crash, projection priced per path, both-roles holdout, stream merge counts, baselines' longform forgetting, gate draws, federated shards; 3A caching | RESOLVED 2026-12-18 (approved by the authors; #7 and #8 decided in D-036; 3B open for day one) | — |
 | D-036 | ELI5 judged by its gain over zero-shot in Phase 3, Phase 5's forgetting and compress_val (review #7); divergence features kept on 2 probe examples, as in Study 1 (review #8) | RESOLVED 2026-12-18 (decided by the authors) | — |
+| D-037 | Second review fixes: InfLoRA memory/device, launcher resume, vLLM export dirs, baseline resume, chunked eval losses, SAPT reflection, federated arm parity, ELI5 in amaun_v2/cap rule/report, B2-B7, baseline parity (AMAUN's init and dropout); D-033 amended (backbone-balanced pooled row, per-backbone seed gate, task-clustered federated bootstrap, gain scale for ELI5) | RESOLVED 2026-12-18 (decided by the authors; irony/GSM8K slack open for day one) | — |

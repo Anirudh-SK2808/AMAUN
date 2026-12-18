@@ -428,18 +428,25 @@ def amaun_order(*, reuse_choice: str | None, backbone: Mapping[str, float],
 
 def amaun_v2_order(*, reuse_choice: str | None, backbone: Mapping[str, float], temp: Mapping[str, float],
                    utilities: Mapping[str, float] | None, tau_u: float | None,
-                   equivalence: float = EQUIVALENCE) -> dict[str, Any]:
+                   equivalence: float = EQUIVALENCE, interval_scale: bool = False) -> dict[str, Any]:
     """C1 (FR-S1.1): REUSE (gate, before training) -> BACKBONE (vs the temporary adapter) -> FUSE -> CREATE.
 
     Unlike :func:`amaun_order`, BACKBONE must reach the equivalence bar of the *temporary adapter's*
     SUPPORT probe score -- the same tolerance CREATE is held to -- instead of the best stored
     candidate's.  Every outcome after the gate is decided with the temporary adapter trained, which
-    the scoring charges (``temp_trained``).  The bar is the sign-safe form (D-027).
+    the scoring charges (``temp_trained``).
+
+    The bar is Phase 5's acceptability bar on SUPPORT: for an interval-scale metric
+    (``interval_scale``, D-027 / D-036) the temporary adapter is CREATE and the backbone is the
+    zero-shot score on the same examples, so BACKBONE must keep ``equivalence`` of the adapter's gain
+    over zero-shot -- i.e. it wins only when the adapter gains nothing (review 2.3).  A ratio-scale
+    metric keeps the sign-safe ratio bar.
     """
     if reuse_choice is not None:
         return {"option": f"REUSE:{reuse_choice}", "step": 1, "temp_trained": False,
                 "reason": "reuse evidence fired (before training)"}
-    bar = equivalence_bar(temp["score"], equivalence=equivalence)
+    bar = equivalence_bar(temp["score"], equivalence=equivalence,
+                          zero_shot=backbone["score"] if interval_scale else None)
     if at_least(backbone["score"], bar):
         return {"option": BACKBONE, "step": 2, "temp_trained": True,
                 "reason": f"backbone SUPPORT score {backbone['score']:.4f} >= bar {bar:.4f} of the temporary adapter's"}
@@ -466,17 +473,21 @@ def predicted_degradation(relative_new: float, forgetting: float) -> float:
 
 def cap_aware_choice(*, backbone_score: float, temp_score: float,
                      best_host: tuple[str, float, float] | None,
-                     best_pair: tuple[str, str, float, float] | None) -> dict[str, Any]:
+                     best_pair: tuple[str, str, float, float] | None,
+                     interval_scale: bool = False) -> dict[str, Any]:
     """C3 (FR-S3.1): at the cap, the option with the smallest predicted worst-task degradation.
 
-    - BACKBONE: the new task's shortfall ``1 - backbone/temp`` on SUPPORT (no forgetting);
+    - BACKBONE: the new task's shortfall on SUPPORT (no forgetting): ``1 - backbone/temp``, or for an
+      interval-scale metric the share of the temporary adapter's gain over zero-shot (the backbone)
+      that BACKBONE loses -- all of it whenever the adapter gains (D-027, review 2.3: the ratio read
+      0 for any ``temp <= 0``, so BACKBONE always won on rescaled BERTScore);
     - FUSE host: ``max(1 - r_hat, f_hat)`` of ``best_host = (id, r_hat, f_hat)``;
     - COMPRESS i+j then CREATE: ``max(1 - r_hat, f_hat)`` of ``best_pair = (i, j, r_hat, f_hat)``
       (j merged into i; the new task then gets its own adapter at full quality).
 
     Ties go to BACKBONE, then FUSE (cheapest first).
     """
-    shortfall = 0.0 if temp_score <= 0 else max(0.0, 1.0 - backbone_score / temp_score)
+    shortfall = task_drop(temp_score, backbone_score, backbone_score if interval_scale else None)
     candidates = [(shortfall, 0, BACKBONE, {"predicted_shortfall": shortfall})]
     if best_host is not None:
         host, r_hat, f_hat = best_host

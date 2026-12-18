@@ -45,6 +45,11 @@ class FusionConfig:
     freeze_source_adapters: bool
     steps: int
     lora_learning_rate: float
+    #: AdamW weight decay of the fusion optimiser, over the fused LoRA factors and the coefficients.
+    #: 0.01 is ``torch.optim.AdamW``'s default, which every Study 1 and Study 2 fusion has used (the
+    #: optimiser was built without the argument); written out so it is visible, not inherited.  With
+    #: the ``free`` parameterisation it pulls each coefficient towards 0 by ``lr * 0.01`` per step.
+    weight_decay: float = 0.01
 
     @classmethod
     def from_config(cls, section: dict[str, Any], *, lora_learning_rate: float) -> "FusionConfig":
@@ -64,6 +69,7 @@ class FusionConfig:
             freeze_source_adapters=bool(section.get("freeze_source_adapters", True)),
             steps=int(section["steps"]),
             lora_learning_rate=lora_learning_rate,
+            weight_decay=float(section.get("weight_decay", 0.01)),
         )
 
 
@@ -123,8 +129,13 @@ def build_fused_model(
     base_model: nn.Module,
     components: Sequence[AdapterDelta],
     cfg: FusionConfig,
+    *,
+    lora_dropout: float = 0.0,
 ) -> FusionState:
     """Replace each adapted base ``Linear`` with a :class:`FusedLoRALinear`.
+
+    ``lora_dropout`` applies to the trainable component's input in training mode (0: AMAUN's fusion,
+    as in Study 1; the continual-LoRA baselines pass the LoRA spec's dropout).
 
     ``components[0]`` is by convention ``A_old`` (the selected repository adapter) and the
     last is ``A_temp``, matching idea.md S6.1's ``alpha*old + (1-alpha)*temp``.
@@ -191,6 +202,7 @@ def build_fused_model(
             trainable_component_indices=trainable,
             shared_logit=global_logit,
             init_value=equal_contribution,
+            lora_dropout=lora_dropout,
         )
         setattr(parent, attribute, fused)
         modules[key] = fused
@@ -246,7 +258,7 @@ def build_optimizer(state: FusionState, cfg: FusionConfig) -> torch.optim.Optimi
     if not alpha_params:
         raise FusionError("no fusion coefficients to optimise")
     groups.append({"params": alpha_params, "lr": cfg.alpha_learning_rate, "name": "alpha"})
-    return torch.optim.AdamW(groups)
+    return torch.optim.AdamW(groups, weight_decay=cfg.weight_decay)
 
 
 def collapse(

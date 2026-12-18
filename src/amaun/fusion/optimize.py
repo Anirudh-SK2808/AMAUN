@@ -141,11 +141,16 @@ def run_fusion_kd(
     budget: Any | None = None,
     gradient_checkpointing: bool = False,
     output_loss_chunk: int | None = None,
+    extra_teachers: Sequence[tuple[AdapterDelta, Sequence[TokenizedBatch]]] = (),
 ) -> tuple[AdapterDelta, FusionRecord]:
     """Run Algorithm 2 and return the optimised fused adapter.
 
     ``components[0]`` must be ``A_old`` (the selected repository adapter, which is also the
-    KD teacher) and ``components[-1]`` is ``A_temp``.  ``gradient_checkpointing`` recomputes each
+    KD teacher) and ``components[-1]`` is ``A_temp``.  ``extra_teachers`` adds ``(adapter,
+    retention batches)`` pairs distilled the same way (Study 2: a COMPRESS whose merged adapter
+    already serves several tasks protects those tasks with that adapter as their teacher; review
+    2.5); their logits are captured before fusion too, and the KD term cycles over every teacher's
+    batches.  ``gradient_checkpointing`` recomputes each
     layer's activations in the backward pass (same gradients, less memory; Study 2, D-034), and
     ``output_loss_chunk`` chunks the task loss's output layer + loss (see ``backward_fusion_losses``).
     """
@@ -166,7 +171,8 @@ def run_fusion_kd(
     teacher: TeacherCache | None = None
     # lambda = 0 or a training-free fusion (steps = 0, the B3 uniform average) has no KD term, so
     # no teacher is captured and no retention batch is ever run (l4_full_study item 2).
-    if kd_cfg.enabled and kd_cfg.lam != 0.0 and fusion_cfg.steps > 0 and retention_batches:
+    extra_teachers = [(delta, list(batches)) for delta, batches in extra_teachers if batches]
+    if kd_cfg.enabled and kd_cfg.lam != 0.0 and fusion_cfg.steps > 0 and (retention_batches or extra_teachers):
         load_delta_into(peft_model, old_adapter)
         teacher = capture_teacher(
             peft_model,
@@ -178,6 +184,15 @@ def run_fusion_kd(
         )
         verify_teacher(teacher, old_adapter.adapter_id)
         record.kd = {**teacher.as_dict(), "lambda": kd_cfg.lam, "enabled": True}
+        for extra_adapter, extra_batches in extra_teachers:
+            load_delta_into(peft_model, extra_adapter)
+            extra = capture_teacher(peft_model, extra_batches, teacher_adapter_id=extra_adapter.adapter_id,
+                                    temperature=kd_cfg.temperature, device=device,
+                                    top_p_truncation=kd_cfg.top_p_truncation)
+            teacher.batches.extend(extra.batches)
+            teacher.logits.extend(extra.logits)
+            record.kd.setdefault("extra_teachers", []).append(extra.as_dict())
+        record.kd["num_batches"] = len(teacher.batches)
     else:
         if not kd_cfg.enabled:
             reason = "kd.enabled=false (ablation A4)"

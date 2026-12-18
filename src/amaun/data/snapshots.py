@@ -29,6 +29,8 @@ from typing import Any, Mapping, Sequence
 from amaun.errors import DataError
 
 SNAPSHOT_SCHEMA_VERSION = 1
+#: ``data.seed`` of every snapshot written before the seed entered the key (configs/datasets/curriculum.yaml).
+LEGACY_DATA_SEED = 1234
 
 
 @dataclass(frozen=True)
@@ -50,9 +52,16 @@ class SnapshotSpec:
     #: task such as ``qa-B`` reads ``qa``'s stream).  Keyed only when set, so every existing
     #: snapshot key -- including run 1's, which l4_full_study verifies -- is unchanged.
     shuffle_key: str | None = None
+    #: ``data.seed`` behind a ``shuffled_buffer`` load (review 4): another seed shuffles the stream into
+    #: other rows, so it must be another snapshot.  Keyed only when it differs from
+    #: :data:`LEGACY_DATA_SEED`, the seed every existing snapshot was written with, so their keys
+    #: (run 1's included, which l4_full_study verifies) are unchanged.
+    data_seed: int | None = None
 
     def as_key_payload(self) -> dict[str, Any]:
         extra = {"shuffle_key": self.shuffle_key} if self.shuffle_key else {}
+        if self.data_seed is not None and int(self.data_seed) != LEGACY_DATA_SEED:
+            extra["data_seed"] = int(self.data_seed)
         return {
             **extra,
             "schema_version": SNAPSHOT_SCHEMA_VERSION,

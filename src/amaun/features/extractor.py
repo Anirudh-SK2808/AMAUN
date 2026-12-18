@@ -280,12 +280,24 @@ def probe_gradients(
 def probe_latency(
     model: Any, delta: AdapterDelta, batch: TokenizedBatch, device: str, *, repeats: int
 ) -> float:
-    """Mean forward-pass wall time with this adapter installed (``Latency_i``)."""
+    """Mean forward-pass wall time with this adapter installed (``Latency_i``).
+
+    The device is synchronised before the clock starts and before it stops: GPU kernels run
+    asynchronously, so without it the time measured Python's dispatch, not the forward (review 4)."""
     load_delta_into(model, delta)
     model.eval()
     moved = batch.to(device)
     model(input_ids=moved.input_ids, attention_mask=moved.attention_mask)  # warm-up
+    _synchronize(device)
     start = time.perf_counter()
     for _ in range(max(1, repeats)):
         model(input_ids=moved.input_ids, attention_mask=moved.attention_mask)
+    _synchronize(device)
     return (time.perf_counter() - start) / max(1, repeats)
+
+
+def _synchronize(device: str) -> None:
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    elif str(device).startswith("mps") and hasattr(torch, "mps"):
+        torch.mps.synchronize()

@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass, field
-from typing import Mapping, Sequence
+from typing import Callable, Hashable, Mapping, Sequence
 
 from amaun.errors import InsufficientSeedsError
 
@@ -67,6 +67,10 @@ class ComparisonResult:
     bootstrap_samples: int
     significant: bool
     interpretation: str
+    #: What one bootstrap draw resamples: ``pairs`` (D-012), ``clusters`` (pairs sharing a cluster move
+    #: together) and/or ``strata`` (each stratum resampled on its own, strata weighted equally).
+    bootstrap_unit: str = "pairs"
+    n_clusters: int | None = None
 
     def as_dict(self) -> dict[str, object]:
         from dataclasses import asdict
@@ -91,15 +95,28 @@ def compare_arms(
     alpha: float = 0.05,
     seed: int = 0,
     min_seeds: int = MIN_SEEDS_FOR_COMPARISON,
+    cluster_of: Callable[[tuple[str, int]], Hashable] | None = None,
+    stratum_of: Callable[[tuple[str, int]], Hashable] | None = None,
 ) -> ComparisonResult:
     """Paired bootstrap comparison. Keys are ``(task_id, seed)``.
 
     Returns the mean difference ``a - b``, a percentile CI, a two-sided bootstrap p-value,
     and Cohen's d on the paired differences.
+
+    ``cluster_of`` (key -> cluster): pairs of one cluster are resampled together -- e.g. the clients
+    of a federated setting scored on one task's shared TEST set, which are not independent.
+    ``stratum_of`` (key -> stratum): the difference is the equal-weight mean of the strata's mean
+    differences, each stratum resampled on its own -- e.g. backbones, so one with three times the
+    pairs does not carry three times the weight.  Neither given: D-012's pair bootstrap, unchanged.
+    A non-finite difference is refused (``ValueError``): NaN compares false with everything, so it
+    would have read as significant with the smallest possible p-value.
     """
     differences, seeds = _paired_values(scores_a, scores_b)
     if not differences:
         raise InsufficientSeedsError(f"no (task, seed) pairs shared by '{arm_a}' and '{arm_b}'")
+    if any(not math.isfinite(d) for d in differences):
+        bad = sum(1 for d in differences if not math.isfinite(d))
+        raise ValueError(f"{bad} of {len(differences)} paired differences of '{arm_a}' vs '{arm_b}' are not finite")
     if len(seeds) < min_seeds:
         raise InsufficientSeedsError(
             f"refusing to compare '{arm_a}' with '{arm_b}': only {len(seeds)} seed(s) present, "
@@ -107,13 +124,37 @@ def compare_arms(
             f"from run-to-run noise (docs/decision_register.md D-012)."
         )
 
-    observed = sum(differences) / len(differences)
     rng = random.Random(seed)
     n = len(differences)
-    resampled_means = []
-    for _ in range(n_bootstrap):
-        sample = [differences[rng.randrange(n)] for _ in range(n)]
-        resampled_means.append(sum(sample) / n)
+    bootstrap_unit, n_clusters = "pairs", None
+    if cluster_of is None and stratum_of is None:
+        observed = sum(differences) / len(differences)
+        resampled_means = []
+        for _ in range(n_bootstrap):
+            sample = [differences[rng.randrange(n)] for _ in range(n)]
+            resampled_means.append(sum(sample) / n)
+    else:
+        keys = sorted(set(scores_a) & set(scores_b))
+        strata: dict[Hashable, dict[Hashable, list[float]]] = {}
+        for key in keys:
+            stratum = stratum_of(key) if stratum_of is not None else None
+            unit = cluster_of(key) if cluster_of is not None else key
+            strata.setdefault(stratum, {}).setdefault(unit, []).append(scores_a[key] - scores_b[key])
+        units = {s: list(u.values()) for s, u in sorted(strata.items(), key=lambda kv: str(kv[0]))}
+        n_clusters = sum(len(u) for u in units.values())
+        bootstrap_unit = "+".join(part for part, on in (("clusters", cluster_of is not None),
+                                                    ("strata", stratum_of is not None)) if on)
+
+        def stratum_mean(groups: Sequence[list[float]]) -> float:
+            return sum(sum(g) for g in groups) / sum(len(g) for g in groups)
+
+        observed = sum(stratum_mean(groups) for groups in units.values()) / len(units)
+        resampled_means = []
+        for _ in range(n_bootstrap):
+            total = 0.0
+            for groups in units.values():
+                total += stratum_mean([groups[rng.randrange(len(groups))] for _ in groups])
+            resampled_means.append(total / len(units))
     resampled_means.sort()
 
     low_index = int((alpha / 2) * n_bootstrap)
@@ -159,4 +200,6 @@ def compare_arms(
         bootstrap_samples=n_bootstrap,
         significant=significant,
         interpretation=interpretation,
+        bootstrap_unit=bootstrap_unit,
+        n_clusters=n_clusters,
     )

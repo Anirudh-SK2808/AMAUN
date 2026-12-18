@@ -85,24 +85,38 @@ def _client_data(study: Any, views: Mapping[str, TaskSplits]):
         study.splits.update(originals)
 
 
+def setting_key(n_clients: int, alpha: float) -> str:
+    """The part of a setting's name the three arms share: everything the clients' data, task orders
+    and local training depend on.  The arm is deliberately not in it (review 2.2)."""
+    return f"fed-n{n_clients}-a{alpha}"
+
+
 def run_setting(study: Any, *, n_clients: int, alpha: float, arm: str, tasks: Sequence[str],
                 round_every: int, min_rows: int, method: str, name: str) -> dict[str, Any]:
+    """One (clients, alpha, arm) setting.  The three arms of a (clients, alpha) pair see the same
+    shards, the same task order per client and the same seeds for every locally trained adapter
+    (both derive from :func:`setting_key`, not from ``name``), so they differ only by the arm."""
     if arm not in ARMS:
         raise FederatedError(f"unknown federated arm '{arm}'; expected one of {ARMS}")
     seed = study.cfg.seed
+    shared = setting_key(n_clients, alpha)
     clients = partition_clients({t: study.splits[t] for t in tasks},
                                 config={"partition": "dirichlet", "num_clients": n_clients, "dirichlet_alpha": alpha},
                                 seed=seed)
     streams: dict[str, list[str]] = {}
     for client in clients:
         held = [t for t in client.task_ids if len(client.shards.get(t, [])) >= min_rows]
-        random.Random(f"{seed}:{name}:{client.client_id}").shuffle(held)
+        random.Random(f"{seed}:{shared}:{client.client_id}").shuffle(held)
         streams[client.client_id] = held
     views = {(c.client_id, t): client_view(study.splits[t], c.shards[t]) for c in clients for t in streams[c.client_id]}
     repos: dict[str, list[AdapterEntry]] = {c.client_id: [] for c in clients}
     serving: dict[str, dict[str, str | None]] = {c.client_id: {} for c in clients}
     arrival: dict[str, dict[str, float]] = {c.client_id: {} for c in clients}
     decisions: dict[str, dict[str, str]] = {c.client_id: {} for c in clients}
+    #: The tasks each stored adapter was trained or fused on (review 2.2).  ``tasks_served`` also lists
+    #: tasks a REUSE routed to it; those carried none of the adapter's training, so they neither join
+    #: its compatibility key nor weigh in FedAvg.
+    trained_on: dict[str, dict[str, list[str]]] = {c.client_id: {} for c in clients}
     server = FederatedServer({"compatibility": {"key": "task_id", "require_same_rank": True,
                                                 "require_same_target_modules": True, "require_same_backbone": True},
                               "aggregation": {"method": method}})
@@ -127,7 +141,7 @@ def run_setting(study: Any, *, n_clients: int, alpha: float, arm: str, tasks: Se
             task_id = streams[cid][step]
             view = views[(cid, task_id)]
             study.runner.ensure_representation(task_id)
-            own_id = f"{name}-{cid}-{task_id}"[:150]
+            own_id = f"{shared}-{cid}-{task_id}"[:150]          # the same adapter (and seed) in every arm
             delta, record = train_adapter(backbone=study.backbone, task=study.tasks[task_id], guard=trainer_guard(view),
                                           lora_spec=study.runner.lora_spec, train_cfg=study.runner.train_cfg,
                                           resolved=study.cfg, adapter_id=own_id, budget=study.runner.budget)
@@ -149,6 +163,7 @@ def run_setting(study: Any, *, n_clients: int, alpha: float, arm: str, tasks: Se
             if outcome == criteria.CREATE:
                 entries.append(own)
                 serving[cid][task_id] = own.adapter_id
+                trained_on[cid][own.adapter_id] = [task_id]
             elif outcome == criteria.BACKBONE:
                 serving[cid][task_id] = None
             elif outcome == "REUSE":
@@ -173,15 +188,22 @@ def run_setting(study: Any, *, n_clients: int, alpha: float, arm: str, tasks: Se
                     if a == target:
                         serving[cid][t] = fused_id
                 serving[cid][task_id] = fused_id
+                trained_on[cid][fused_id] = trained_on[cid].pop(target, list(old.metadata.tasks_served)) + [task_id]
             decisions[cid][task_id] = option
             arrival[cid][task_id] = score(cid, task_id, f"fed:{name}:{cid}:{task_id}:arrival")
             cleanup(study.backbone.device)
         if arm != "none" and (step + 1) % round_every == 0:
-            rounds.append(_round(study, server, clients, repos, serving, views, arm=arm, index=len(rounds), name=name))
+            rounds.append(_round(study, server, clients, repos, serving, views, arm=arm, index=len(rounds), name=name,
+                                 trained_on=trained_on))
 
     final = {c.client_id: {t: score(c.client_id, t, f"fed:{name}:{c.client_id}:{t}:final")
                            for t in streams[c.client_id]} for c in clients}
-    forgetting = {cid: {t: criteria.relative_drop(arrival[cid][t], final[cid][t]) for t in final[cid]} for cid in final}
+    # D-027 wherever a task's metric is interval-scale (none of the configured tasks is; a zero-shot
+    # score is measured only for such a task).
+    zero_shot = {t: study._zero_shot(t, split=SplitName.TEST, n=study._examples("test", t))
+                 for t in {t for per in final.values() for t in per}}
+    forgetting = {cid: {t: criteria.task_drop(arrival[cid][t], final[cid][t], zero_shot.get(t)) for t in final[cid]}
+                  for cid in final}
     scores = [v for per in final.values() for v in per.values()]
     counts: dict[str, int] = {}
     for per in decisions.values():
@@ -193,6 +215,7 @@ def run_setting(study: Any, *, n_clients: int, alpha: float, arm: str, tasks: Se
                     "min_client_rows": min_rows, "aggregation_method": method if arm == "gated" else
                     ("factor averaging (FedIT)" if arm == "fedavg_lora" else None)},
         "clients": [{**c.as_dict(), "stream": streams[c.client_id]} for c in clients],
+        "shared_by_arms": shared,
         "decisions": decisions, "decision_counts": counts,
         "arrival_scores": arrival, "final_scores": final, "forgetting": forgetting,
         "mean_final_score": sum(scores) / len(scores) if scores else None,
@@ -206,14 +229,17 @@ def run_setting(study: Any, *, n_clients: int, alpha: float, arm: str, tasks: Se
 
 def _round(study: Any, server: FederatedServer, clients: Sequence[Any], repos: dict[str, list[AdapterEntry]],
            serving: dict[str, dict[str, str | None]], views: Mapping[tuple[str, str], TaskSplits], *, arm: str,
-           index: int, name: str) -> dict[str, Any]:
+           index: int, name: str, trained_on: dict[str, dict[str, list[str]]] | None = None) -> dict[str, Any]:
     updates = []
+    trained_on = trained_on if trained_on is not None else {}
     for client in clients:
         cid = client.client_id
         for entry in repos[cid]:
-            n = sum(len(views[(cid, t)][SplitName.TRAIN]) for t in entry.metadata.tasks_served if (cid, t) in views)
+            # The tasks the adapter was trained or fused on: its compatibility key and FedAvg weight.
+            tasks = (trained_on.get(cid) or {}).get(entry.adapter_id) or list(entry.metadata.tasks_served)
+            n = sum(len(views[(cid, t)][SplitName.TRAIN]) for t in tasks if (cid, t) in views)
             updates.append(ClientUpdate(client_id=cid, entry=entry, n_examples=max(1, n),
-                                        task_ids=list(entry.metadata.tasks_served), round_index=index))
+                                        task_ids=list(tasks), round_index=index))
     upload = sum(build_payload(client_id=u.client_id, delta=u.entry.delta, metadata=u.entry.metadata).size_bytes()
                  for u in updates)
     groups = group_updates(updates, config=server.config["compatibility"])
@@ -244,6 +270,8 @@ def _round(study: Any, server: FederatedServer, clients: Sequence[Any], repos: d
             metadata = dataclasses.replace(update.entry.metadata, adapter_id=new_id,
                                            origin=AdapterOrigin.AGGREGATED.value)
             repos[cid][position] = AdapterEntry(delta=new_delta, metadata=metadata)
+            if cid in trained_on and old_id in trained_on[cid]:
+                trained_on[cid][new_id] = trained_on[cid].pop(old_id)
             for t, a in list(serving[cid].items()):
                 if a == old_id:
                     serving[cid][t] = new_id

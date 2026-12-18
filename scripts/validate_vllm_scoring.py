@@ -46,6 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from amaun.adapters.delta import AdapterDelta, LayerDelta
 from amaun.adapters.lora import LoRASpec, MergedWeights, ensure_lora, iter_lora_modules, zero_delta_
 from amaun.data.splits import SplitName, utility_guard
+from amaun.evaluation.bertscore import BERTScoreConfig, BERTScorer
 from amaun.evaluation.evaluator import EvaluationResult, Evaluator
 from amaun.evaluation.vllm_backend import (NoiseRule, VLLMClient, VLLMConfig, VLLMEvaluator, compare, discordant,
                                            noise_referenced_failures)
@@ -119,6 +120,14 @@ def main() -> int:
         return 2
     reference = Evaluator(backbone, dataclasses.replace(generation, batch_size=rule.reference_batch_size),
                           batch_size=int(cfg.get("training.batch_size")))
+    # longform's primary metric is rescaled BERTScore (review 4): every path scores it with the
+    # study's own scorer, as FullStudy installs it, or the task cannot be validated at all.
+    scorers = {}
+    if cfg.get("evaluation.bertscore", None):
+        scorers["bertscore_f1"] = BERTScorer(BERTScoreConfig.from_config(cfg.get("evaluation.bertscore")),
+                                             device=backbone.device)
+    for evaluator in (hf, reference):
+        evaluator.scorers.update(scorers)
     client = VLLMClient(VLLMConfig(base_url=args.vllm_url, served_model="base",
                                    adapter_dir=str(Path(args.out).parent / "vllm_adapters")),
                         target_modules=lora_spec.target_modules, base_model=str(cfg.backbone.model_id))
@@ -126,7 +135,7 @@ def main() -> int:
         print("the vLLM scoring path is greedy only (do_sample false, num_beams 1)")
         return 2
     remote = VLLMEvaluator(backbone, client, max_new_tokens=generation.max_new_tokens,
-                           repetition_penalty=generation.repetition_penalty)
+                           repetition_penalty=generation.repetition_penalty, scorers=scorers)
 
     deltas = [None] + [AdapterDelta.load(Path(p) / "delta.pt") for p in args.adapters]
     if args.synthetic_adapters:
@@ -162,7 +171,11 @@ def main() -> int:
         return report
 
     def key_of(task_id, delta):
-        return f"{task_id}__{'backbone' if delta is None else delta.adapter_id}__n{n_for.get(task_id, n_default)}"
+        # --resume reuses a part only for the same backbone checkpoint and the same adapter *content*
+        # (review 4): an id alone can name another adapter after a retrain or on another backbone.
+        content = "backbone" if delta is None else f"{delta.adapter_id}-{delta.content_hash()[:16]}"
+        return (f"{cfg.backbone.name}__{str(cfg.backbone.revision)[:12]}__{task_id}__{content}"
+                f"__n{n_for.get(task_id, n_default)}").replace("/", "_")
 
     # Every vLLM pass first (minutes in all): the server is needed only until this line prints, so
     # on a shared GPU it can be stopped while the slow HF passes run.

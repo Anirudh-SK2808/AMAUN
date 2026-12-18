@@ -181,7 +181,8 @@ full_study:
              always_merge, reuse_only, fuse_only]
   utility_cv: {holdout: both_roles, nested_selection: true}     # C5
   caps: [null, 12]                 # Phase 5 at the cap = the 12 seeds
-  related_groups: [[sum, xsum, billsum, longform], [qa, adv_qa, squad_v2, domain, boolq],
+  # boolq is registered in the `unrelated` stratum (related_to: null), so it is in no group (review 4).
+  related_groups: [[sum, xsum, billsum, longform], [qa, adv_qa, squad_v2, domain],
                    [sentiment, yelp, rotten, irony, hate], [instr, dialog, longform], [ner, fewnerd],
                    [topic, dbpedia]]
   criteria: {equivalence: 0.98, forgetting: 0.01, eligibility: 0.05, bootstrap_resamples: 1000,
@@ -192,6 +193,9 @@ full_study:
 utility:
   reuse_gate:
     tie_break: similarity          # C4
+    # Recorded with the fitted gate; the probes themselves use full_study.probe_examples (64), so
+    # the two are kept equal (it said 16, Study 1's value, while every probe used 64; review 4).
+    probe_examples: 64
 
 study2:
   # D-034: the registered runs.  Three seeds where they are cheap (Qwen2.5-1.5B), one seed on the two
@@ -284,6 +288,8 @@ run_mode_overrides:
       reuse_gate_draws: 2
       caps: [null, 5]
       utility_fit_gate: {min_pairs: 4, min_beneficial_fraction: 0.0, max_beneficial_fraction: 1.0}
+    utility:
+      reuse_gate: {probe_examples: 2}        # = full_study.probe_examples above
     study2:
       fused_host_pairs: 2
       reuse_gate_draw_pool: 4
@@ -297,6 +303,7 @@ run_mode_overrides:
         caps: [null, 3]
         baselines: [olora, inflora, sapt]
       federated:
+        seeds: null                    # the dummy tier runs any seed (D-034's registration is for actual runs)
         clients: [2]
         alphas: [1.0]
         arms: [gated, fedavg_lora, none]

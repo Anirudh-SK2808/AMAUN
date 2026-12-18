@@ -79,7 +79,7 @@ from amaun.models.backbone import (
     assert_fingerprint_unchanged,
 )
 from amaun.models.generation import GenerationConfig
-from amaun.training.lora_trainer import train_adapter
+from amaun.training.lora_trainer import evaluate_loss, train_adapter
 from amaun.utils.logging import get_logger
 from amaun.utils.resources import ResourceMonitor, cleanup, memory_snapshot, stability_report
 from amaun.utils.tracking import ExperimentTracker
@@ -486,6 +486,8 @@ class DecisionStudy:
             "generation": "generation runs one example at a time; reduce the task's max_input_tokens",
             "probe_step": ("set training.gradient_checkpointing and training.output_loss_chunk (the gradient "
                            "probe follows them in Study 2), or reduce features.gradient.reference_batch_size"),
+            "eval_loss_step": ("set training.output_loss_chunk: the trainer's intermediate validation loss and "
+                               "the evaluator's teacher-forced loss follow it in Study 2 (review 1.5)"),
         }
         fresh = extract_delta(self.peft_model, adapter_id="preflight-old")
         other = AdapterDelta(layers=fresh.layers, adapter_id="preflight-new")
@@ -535,6 +537,19 @@ class DecisionStudy:
                                     loss_chunk=self.runner.probe_loss_chunk)
                     self.peft_model.zero_grad(set_to_none=True)
                     probe_semantic_divergence(self.peft_model, fresh, other, [batch_of(longest[:2])], device)
+                    zero_delta_(self.peft_model)
+                    self.peft_model.eval()
+                    return int(batch.input_ids.shape[1])
+                if check == "eval_loss_step":
+                    # The trainer's intermediate validation loss and the evaluator's teacher-forced loss
+                    # (Study 2): a forward at the training batch on the longest rows, chunked as they are.
+                    batch = batch_of(longest).to(device)
+                    load_delta_into(self.peft_model, fresh)
+                    with torch.inference_mode():
+                        evaluate_loss(self.peft_model, [batch], device, chunk=self.runner.train_cfg.output_loss_chunk,
+                                      head_model=self.backbone.model)
+                        if self.final_evaluator.loss_chunk:
+                            lm_loss(self.peft_model, batch, chunk=self.final_evaluator.loss_chunk)
                     zero_delta_(self.peft_model)
                     self.peft_model.eval()
                     return int(batch.input_ids.shape[1])
@@ -1266,8 +1281,13 @@ class DecisionStudy:
         )
         return table
 
+    def _phase_durations(self) -> dict[str, float]:
+        """Wall seconds per phase as the summary reports them (Study 1: this session's clock)."""
+        return dict(self.clock.phases)
+
     def _finish(self, summary: dict[str, Any]) -> None:
-        summary["durations_seconds"] = dict(self.clock.phases)
+        summary["durations_seconds"] = self._phase_durations()
+        summary["durations_seconds_this_session"] = dict(self.clock.phases)
         summary["total_wall_seconds"] = self.clock.elapsed
         summary["fits_time_budget"] = self.clock.elapsed <= self.clock.budget and not self.clock.skipped
         summary["skipped"] = list(self.clock.skipped)

@@ -89,11 +89,15 @@ def chunked_cross_entropy(hidden: torch.Tensor, labels: torch.Tensor, head: Any,
     selected = hidden[:, :-1, :][keep]
     targets = shift_labels[keep]
     count = targets.numel()
+    if count == 0:
+        # As masked_cross_entropy: NaN over no position, but on the graph (an empty selection's sum
+        # divided by zero), so backward() runs and sends zero gradients instead of raising (review 4).
+        return selected.float().sum() / 0.0
     total = torch.zeros((), device=hidden.device, dtype=torch.float32)
     for start in range(0, count, chunk):
         total = total + checkpoint(_chunk_loss_sum, head, softcap, selected[start:start + chunk],
                                    targets[start:start + chunk], use_reentrant=False)
-    return total / count   # nothing kept -> 0 / 0 = NaN, as masked_cross_entropy
+    return total / count
 
 
 def lm_loss(model: Any, batch: Any, *, chunk: int | None, call: Callable[..., Any] | None = None) -> torch.Tensor:

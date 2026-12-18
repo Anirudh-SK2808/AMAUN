@@ -30,8 +30,8 @@ CANDIDATES = [
     ("yelp", "fancyzhx/yelp_polarity", None),
     ("rotten", "cornell-movie-review-data/rotten_tomatoes", None),
     ("adv_qa", "UCLNLP/adversarial_qa", "adversarialQA"),
-    ("multi_news", "alexfabbri/multi_news", None),
-    ("wnut17", "leondz/wnut_17", None),
+    ("billsum", "FiscalNote/billsum", None),          # replaced multi_news (configs/datasets/study2_tasks.yaml)
+    ("fewnerd", "DFKI-SLT/few-nerd", "supervised"),   # replaced wnut17
     ("irony", "cardiffnlp/tweet_eval", "irony"),
     ("hate", "cardiffnlp/tweet_eval", "hate"),
     ("squad_v2", "rajpurkar/squad_v2", None),

@@ -11,8 +11,10 @@ loads a model and never re-scores anything.  The unit of replication is the run 
   quality by TOST at +-0.02 of CREATE, and stored bytes.  Everything else is secondary.
 
 Phase 5 quality per (task, seed) is the executed option's TEST score divided by |CREATE's|, so a
-difference of 0.01 is 1 % of CREATE on every metric.  Stream and federated scores are scaled the same
-way by the reference arm that keeps one adapter per task (``always_separate``; ``none``).
+difference of 0.01 is 1 % of CREATE on every metric; for an interval-scale metric (ELI5) it is a share of
+CREATE's gain over zero-shot (D-037).  Stream and federated scores are scaled the same way by the
+reference arm that keeps one adapter per task (``always_separate``; ``none``).  The pooled row weights
+backbones equally and needs 3 seeds on each; federated pairs are resampled by task (D-037).
 """
 
 from __future__ import annotations
@@ -23,7 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from amaun.analysis.reanalysis import cost_table, decision_attribution
+from amaun.analysis.reanalysis import cost_table, decision_attribution, task_scale
+from amaun.continual import study_criteria as criteria
 from amaun.errors import InsufficientSeedsError
 from amaun.evaluation.stats import aggregate_seeds, compare_arms
 
@@ -134,12 +137,12 @@ def check_runs(runs: Sequence[Run], *, run_mode: str, ignored: Sequence[str] = D
     """D-033 rule 2: mark every run that may not enter the tables, with the reason."""
     for run in runs:
         run.design_hash = design_hash(run.config, ignored)
-    designs: dict[str, int] = {}
-    for run in runs:
-        designs[run.design_hash] = designs.get(run.design_hash, 0) + 1
-    reference = max(designs, key=lambda h: (designs[h], h)) if designs else None
-    reference_run = next((r for r in runs if r.design_hash == reference), None)
-    for run in runs:
+        # A run that stopped before Phase 7 (aborted by the preflight or the time budget, or still
+        # running) has no complete result, whatever its failure list says (review 3.2).
+        if run.summary.get("aborted"):
+            run.excluded.append(f"aborted: {run.summary['aborted']}")
+        elif "P7" not in run.summary:
+            run.excluded.append("unfinished: the summary has no Phase 7")
         if run.run_mode != run_mode:
             run.excluded.append(f"run mode {run.run_mode}, not {run_mode}")
         if run.summary.get("failures"):
@@ -147,12 +150,20 @@ def check_runs(runs: Sequence[Run], *, run_mode: str, ignored: Sequence[str] = D
         if run.summary.get("skipped"):
             items = ", ".join(str(s.get("item", s)) for s in run.summary["skipped"])
             run.excluded.append(f"skipped by the time budget: {items}")
-        if run.design_hash != reference and reference_run is not None:
-            keys = _differing_keys(_without(run.config, ignored), _without(reference_run.config, ignored))
-            run.excluded.append(f"design differs from the other runs at: {', '.join(keys[:8])}")
         registered = registered_seeds(run.config).get(run.backbone)
         if registered is not None and run.seed not in registered:
             run.excluded.append(f"seed {run.seed} is not registered for {run.backbone} (D-034)")
+    # Only otherwise-valid runs vote on the design the others must match.
+    voters = [r for r in runs if not r.excluded] or list(runs)
+    designs: dict[str, int] = {}
+    for run in voters:
+        designs[run.design_hash] = designs.get(run.design_hash, 0) + 1
+    reference = max(designs, key=lambda h: (designs[h], h)) if designs else None
+    reference_run = next((r for r in voters if r.design_hash == reference), None)
+    for run in runs:
+        if run.design_hash != reference and reference_run is not None:
+            keys = _differing_keys(_without(run.config, ignored), _without(reference_run.config, ignored))
+            run.excluded.append(f"design differs from the other runs at: {', '.join(keys[:8])}")
     for key in {(r.backbone, r.seed) for r in runs}:
         healthy = [r for r in runs if (r.backbone, r.seed) == key and not r.excluded]
         for run in healthy[1:]:
@@ -227,19 +238,24 @@ def _agg(values: Sequence[float]) -> dict[str, Any] | None:
 
 
 def paired(name_a: str, name_b: str, a: Mapping[tuple[str, int], float], b: Mapping[tuple[str, int], float], *,
-           resamples: int, tost_delta: float | None = None, min_seeds: int = MIN_SEEDS) -> dict[str, Any]:
+           resamples: int, tost_delta: float | None = None, min_seeds: int = MIN_SEEDS,
+           cluster_of: Callable[[tuple[str, int]], Any] | None = None,
+           stratum_of: Callable[[tuple[str, int]], Any] | None = None) -> dict[str, Any]:
     """``compare_arms`` at 95 %, plus TOST from the same resamples at 90 % when ``tost_delta`` is set.
-    Below 3 registered seeds (D-034) the pairs are the tasks of that seed, and the result says so."""
+    Below 3 registered seeds (D-034) the pairs are the tasks of that seed, and the result says so.
+    ``cluster_of`` / ``stratum_of``: see :func:`compare_arms` (D-037)."""
+    extra = {"cluster_of": cluster_of, "stratum_of": stratum_of}
     try:
-        result = compare_arms(name_a, name_b, a, b, n_bootstrap=resamples, alpha=0.05, min_seeds=min_seeds).as_dict()
+        result = compare_arms(name_a, name_b, a, b, n_bootstrap=resamples, alpha=0.05, min_seeds=min_seeds,
+                              **extra).as_dict()
         if min_seeds < MIN_SEEDS:
             result["resampling"] = f"tasks within {min_seeds} registered seed(s) (D-034); no seed variance"
         if tost_delta is not None:
-            ci90 = compare_arms(name_a, name_b, a, b, n_bootstrap=resamples, alpha=0.10, min_seeds=min_seeds)
+            ci90 = compare_arms(name_a, name_b, a, b, n_bootstrap=resamples, alpha=0.10, min_seeds=min_seeds, **extra)
             result["tost"] = {"delta": tost_delta, "ci90": [ci90.ci_low, ci90.ci_high],
                               "equivalent": -tost_delta < ci90.ci_low and ci90.ci_high < tost_delta}
         return result
-    except InsufficientSeedsError as exc:
+    except (InsufficientSeedsError, ValueError) as exc:
         return {"refused": str(exc), "n_pairs": len(set(a) & set(b))}
 
 
@@ -258,8 +274,9 @@ def _comparison(run: Run) -> dict[str, Any] | None:
 
 
 def phase5_values(run: Run, payloads: Mapping[str, Mapping[str, Any]], *, cap: str, policy: str) -> dict[str, dict[str, float]]:
-    """Per eligible task: the executed option's quality (TEST score / |CREATE's|), stored bytes and
-    forgetting, for one policy at one cap."""
+    """Per eligible task: the executed option's quality in units of CREATE's (TEST score / |CREATE's|;
+    for an interval-scale metric, the share of CREATE's gain over zero-shot, D-027 / D-037), stored
+    bytes and forgetting, for one policy at one cap."""
     comparison = _comparison(run) or {}
     out = {}
     for task in comparison.get("eligible_tasks") or []:
@@ -270,10 +287,9 @@ def phase5_values(run: Run, payloads: Mapping[str, Mapping[str, Any]], *, cap: s
         if not row.get("measured") or row.get("executed") not in payload["options"]:
             continue
         option = payload["options"][row["executed"]]
-        create = float(payload["options"]["CREATE"]["new_task_score"])
-        scale = abs(create) if create else 1.0
-        out[task] = {"quality": float(option["new_task_score"]) / scale, "bytes": float(option["stored_bytes"]),
-                     "forgetting": float(row.get("forgetting") or 0.0)}
+        offset, scale = task_scale(payload)
+        out[task] = {"quality": (float(option["new_task_score"]) - offset) / scale,
+                     "bytes": float(option["stored_bytes"]), "forgetting": float(row.get("forgetting") or 0.0)}
     return out
 
 
@@ -325,14 +341,34 @@ def phase5(runs: Sequence[Run], *, resamples: int) -> dict[str, Any]:
             for margin, pols in sens.items()}
         comparisons[backbone] = _phase5_comparisons(values, resamples=resamples,
                                                     min_seeds=_threshold(runs, backbone))
-    comparisons["pooled_over_backbones"] = _phase5_comparisons(pooled_values, resamples=resamples)
-    comparisons["pooled_over_backbones"]["note"] = "secondary (D-033 rule 5): pairs keyed by backbone and task"
+    comparisons["pooled_over_backbones"] = pooled_comparison(pooled_values, resamples=resamples)
     return {"tables": tables, "comparisons": comparisons, "sensitivity_margins": sensitivity,
             "scale": "quality = executed option's TEST score / |CREATE's TEST score| per (task, seed)"}
 
 
+def pooled_comparison(values: Mapping[tuple[str, str], Mapping[tuple[str, int], Mapping[str, float]]], *,
+                      resamples: int) -> dict[str, Any]:
+    """The secondary pooled row (D-033 rule 5, D-037): every backbone weighted equally (a stratified
+    bootstrap, so Qwen's three seeds do not carry three times the weight), and D-034's rule that the
+    pooled row keeps the 3-seed threshold applied per backbone -- one backbone's three seeds no longer
+    lift the gate for backbones run with one."""
+    seeds: dict[str, set[int]] = {}
+    for table in values.values():
+        for name, seed in table:
+            seeds.setdefault(name.split("/", 1)[0], set()).add(seed)
+    short = {b: sorted(v) for b, v in sorted(seeds.items()) if len(v) < MIN_SEEDS}
+    if short:
+        return {"refused": (f"D-034: the pooled row keeps the {MIN_SEEDS}-seed rule on every backbone it pools; "
+                            f"{', '.join(f'{b} has seeds {v}' for b, v in short.items())}"),
+                "seeds_by_backbone": {b: sorted(v) for b, v in sorted(seeds.items())}}
+    out = _phase5_comparisons(values, resamples=resamples, stratum_of=lambda key: key[0].split("/", 1)[0])
+    out["note"] = "secondary (D-033 rule 5): backbones weighted equally, pairs resampled within each (D-037)"
+    return out
+
+
 def _phase5_comparisons(values: Mapping[tuple[str, str], Mapping[tuple[str, int], Mapping[str, float]]], *,
-                        resamples: int, min_seeds: int = MIN_SEEDS) -> dict[str, Any]:
+                        resamples: int, min_seeds: int = MIN_SEEDS,
+                        stratum_of: Callable[[tuple[str, int]], Any] | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"primary": None, "secondary": {}}
     caps = sorted({cap for cap, _ in values})
     for cap in caps:
@@ -346,11 +382,11 @@ def _phase5_comparisons(values: Mapping[tuple[str, str], Mapping[tuple[str, int]
             primary = cap == "no_cap" and policy == REFERENCE
             row = {"quality": paired(PRIMARY, policy, pick(mine, "quality"), pick(theirs, "quality"),
                                      resamples=resamples, tost_delta=TOST_DELTA if primary else None,
-                                     min_seeds=min_seeds),
+                                     min_seeds=min_seeds, stratum_of=stratum_of),
                    "bytes": paired(PRIMARY, policy, pick(mine, "bytes"), pick(theirs, "bytes"), resamples=resamples,
-                                   min_seeds=min_seeds),
+                                   min_seeds=min_seeds, stratum_of=stratum_of),
                    "forgetting": paired(PRIMARY, policy, pick(mine, "forgetting"), pick(theirs, "forgetting"),
-                                        resamples=resamples, min_seeds=min_seeds)}
+                                        resamples=resamples, min_seeds=min_seeds, stratum_of=stratum_of)}
             if primary:
                 out["primary"] = {"comparison": f"{PRIMARY} vs {REFERENCE}, no cap", **row}
             out["secondary"].setdefault(cap, {})[policy] = row
@@ -390,7 +426,7 @@ def fuse_grid(runs: Sequence[Run]) -> dict[str, Any]:
                     if not key.startswith("FUSE:") or key not in table["acceptability"]:
                         continue
                     verdict = table["acceptability"][key]
-                    harmful = float(verdict.get("forgetting") or 0.0) > criterion
+                    harmful = not criteria.at_most(float(verdict.get("forgetting") or 0.0), criterion)
                     row["fuse"] += 1
                     row["acceptable"] += bool(verdict.get("acceptable"))
                     row["harmful"] += harmful
@@ -449,10 +485,14 @@ def reuse_gate(runs: Sequence[Run]) -> dict[str, Any]:
     for backbone, group in _by_backbone(runs).items():
         shares, agreement = [], []
         for run in group:
-            draws = [p["reuse_gate_draws"] for p in _payloads(run).values() if p.get("reuse_gate_draws")]
+            eligible = set((_comparison(run) or {}).get("eligible_tasks") or ())
+            draws = [p["reuse_gate_draws"] for t, p in _payloads(run).items()
+                     if p.get("reuse_gate_draws") and (not eligible or t in eligible)]
             if not draws:
                 continue
-            shares.append(_mean(float(d.get("acceptable_share") or 0.0) for d in draws))
+            measured_shares = [float(d["acceptable_share"]) for d in draws if d.get("acceptable_share") is not None]
+            if measured_shares:
+                shares.append(_mean(measured_shares))
             agreement.append(_mean(
                 1.0 if d.get("selection_frequency") and max(d["selection_frequency"], key=lambda k: (
                     d["selection_frequency"][k], k)) == d.get("main_decision") else 0.0 for d in draws))
@@ -471,14 +511,38 @@ def utility(runs: Sequence[Run]) -> dict[str, Any]:
                 selected[row["selected"]] = selected.get(row["selected"], 0) + 1
         oof = [((row.get("candidates") or {}).get(row.get("selected")) or {}).get("oof_decision_accuracy")
                for row in p4]
+        nested = [_nested(r) for r in group]
         out[backbone] = {
             "supervision_pairs": _agg([r.get("n_pairs") for r in p3]),
             "beneficial_fraction": _agg([r.get("beneficial_fraction") for r in p3]),
             "fused_host_pairs": _agg([r.get("n_fused_host_pairs") for r in p3]),
             "fused_host_beneficial_fraction": _agg([r.get("fused_host_beneficial_fraction") for r in p3]),
             "selected_model": selected, "selected_oof_decision_accuracy": _agg(oof),
+            # C5 (R1-3, R3-2): the whole selection inside each outer both-roles fold -- unbiased, unlike
+            # the selected model's out-of-fold accuracy above.
+            "nested_thresholded_decision_accuracy": _agg([n.get("thresholded_decision_accuracy") for n in nested if n]),
+            "nested_fuse_rate": _agg([n.get("fuse_rate") for n in nested if n]),
+            "nested_holdout": sorted({str(n.get("holdout")) for n in nested if n}),
             "repeatability": {r.label: (r.summary.get("P7") or {}).get("verdict") for r in group},
         }
+    return out
+
+
+def _nested(run: Run) -> dict[str, Any] | None:
+    path = run.root / "utility_supervision.json"
+    if not path.exists():
+        return None
+    return ((_load(path).get("revised_utility_models") or {}).get("nested_evaluation")) or None
+
+
+def _phase_hours(run: Run) -> dict[str, float]:
+    """Hours per phase over every session of the run (review 3.3): the checkpoint's cumulative
+    ``projected_vs_actual_hours``; ``durations_seconds`` (this session only, in runs written before
+    D-037) only where that is missing."""
+    actual = {p: (v or {}).get("actual") for p, v in (run.summary.get("projected_vs_actual_hours") or {}).items()}
+    out = {p: float(h) for p, h in actual.items() if h}
+    for phase, seconds in (run.summary.get("durations_seconds") or {}).items():
+        out.setdefault(phase, float(seconds) / 3600)
     return out
 
 
@@ -496,13 +560,15 @@ def costs(runs: Sequence[Run]) -> dict[str, Any]:
                 cell["mean_seconds"].append(row["mean_seconds"])
                 if row.get("peak_gib") is not None:
                     cell["peak_gib"].append(row["peak_gib"])
-        phases = sorted({p for r in group for p in (r.summary.get("durations_seconds") or {})})
+        hours = {r.label: _phase_hours(r) for r in group}
+        phases = sorted({p for per in hours.values() for p in per})
         out[backbone] = {
             "per_action": {a: {"mean_seconds": _agg(c["mean_seconds"]),
                                "peak_gib_max": max(c["peak_gib"]) if c["peak_gib"] else None}
                            for a, c in sorted(actions.items())},
-            "hours_per_phase": {p: _agg([(r.summary.get("durations_seconds") or {}).get(p, 0.0) / 3600 for r in group])
-                                for p in phases},
+            "hours_per_phase": {p: _agg([hours[r.label][p] for r in group if p in hours[r.label]]) for p in phases},
+            "projected_hours_per_phase": {p: _agg([((r.summary.get("projected_vs_actual_hours") or {}).get(p) or {})
+                                                   .get("projected") for r in group]) for p in phases},
             "total_hours": _agg([float(r.summary.get("total_wall_seconds") or 0.0) / 3600 for r in group]),
         }
     return out
@@ -537,6 +603,7 @@ def streams(runs: Sequence[Run], *, resamples: int) -> dict[str, Any]:
     for backbone, group in _by_backbone(runs).items():
         cells: dict[tuple[str, str, str], dict[str, list[float]]] = {}
         finals: dict[tuple[str, str], dict[tuple[str, int], float]] = {}     # (cap, arm) on the random order
+        zero_shot: dict[tuple[str, int], float] = {}                           # interval-scale tasks (D-027)
         scoring: dict[str, set[str]] = {}
         for run in group:
             for order, data in _stream_files(run):
@@ -555,23 +622,38 @@ def streams(runs: Sequence[Run], *, resamples: int) -> dict[str, Any]:
                 if order == "random":
                     for task, score in (data.get("final_scores") or {}).items():
                         finals.setdefault((cap, arm), {})[(task, run.seed)] = float(score)
+                    for task, score in (data.get("zero_shot_scores") or {}).items():
+                        zero_shot[(task, run.seed)] = float(score)
         table: dict[str, Any] = {}
         for (order, cap, arm), cell in sorted(cells.items()):
             table.setdefault(order, {}).setdefault(cap, {})[arm] = {m: _agg(v) for m, v in cell.items()}
         tables[backbone] = {"orders": table, "test_scoring": {o: sorted(s) for o, s in scoring.items()}}
         comparisons[backbone] = _stream_comparisons(finals, resamples=resamples,
-                                                    min_seeds=_threshold(runs, backbone))
+                                                    min_seeds=_threshold(runs, backbone), zero_shot=zero_shot)
     return {"tables": tables, "comparisons": comparisons,
             "scale": (f"(final score - other arm's) / |{REFERENCE}'s final score| per (task, seed), random order; "
+                      f"for an interval-scale metric / ({REFERENCE}'s gain over the zero-shot score) (D-037); "
                       "baselines (no cap) are compared with the no-cap arms")}
 
 
-def _scaled(values: Mapping[tuple[str, int], float], reference: Mapping[tuple[str, int], float]) -> dict[tuple[str, int], float]:
-    return {key: v / (abs(reference[key]) if reference.get(key) else 1.0) for key, v in values.items()}
+def _scaled(values: Mapping[tuple[str, int], float], reference: Mapping[tuple[str, int], float],
+            zero_shot: Mapping[tuple[str, int], float] | None = None) -> dict[tuple[str, int], float]:
+    """Scores in units of the reference arm's: ``v / |reference|``, or for an interval-scale task
+    (``zero_shot`` given for it) ``(v - zero-shot) / (reference - zero-shot)`` -- dividing rescaled
+    BERTScore by a reference near 0 magnified ELI5 10-100x in the pooled mean (review 2.3)."""
+    out = {}
+    for key, v in values.items():
+        ref, zs = reference.get(key), (zero_shot or {}).get(key)
+        if zs is not None and ref is not None and ref - zs > 0:
+            out[key] = (v - zs) / (ref - zs)
+        else:
+            out[key] = v / (abs(ref) if ref else 1.0)
+    return out
 
 
 def _stream_comparisons(finals: Mapping[tuple[str, str], Mapping[tuple[str, int], float]], *, resamples: int,
-                        min_seeds: int = MIN_SEEDS) -> dict[str, Any]:
+                        min_seeds: int = MIN_SEEDS,
+                        zero_shot: Mapping[tuple[str, int], float] | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     reference = finals.get(("no_cap", REFERENCE)) or {}
     for (cap, arm), mine in sorted(finals.items()):
@@ -580,10 +662,49 @@ def _stream_comparisons(finals: Mapping[tuple[str, str], Mapping[tuple[str, int]
         for (other_cap, other), theirs in sorted(finals.items()):
             if other == PRIMARY or other_cap != cap:
                 continue
-            out.setdefault(cap, {})[other] = paired(PRIMARY, other, _scaled(mine, reference), _scaled(theirs, reference),
-                                                    min_seeds=min_seeds,
-                                                    resamples=resamples)
+            out.setdefault(cap, {})[other] = paired(PRIMARY, other, _scaled(mine, reference, zero_shot),
+                                                    _scaled(theirs, reference, zero_shot),
+                                                    min_seeds=min_seeds, resamples=resamples)
     return out
+
+
+def compression(runs: Sequence[Run]) -> dict[str, Any]:
+    """R3-6 / R3-9: every compression event of every stream (a COMPRESS, or a FUSE taken at the cap),
+    with the affected tasks' scores right before, right after and at the end of the stream, and their
+    retention of the score before (a share of the gain over zero-shot for an interval-scale task)."""
+    out: dict[str, Any] = {}
+    for backbone, group in _by_backbone(runs).items():
+        rows: dict[str, list[dict[str, Any]]] = {}
+        for run in group:
+            for order, data in _stream_files(run):
+                events = data.get("compression_events") or []
+                if not events:
+                    continue
+                zero = data.get("zero_shot_scores") or {}
+                name = f"{order} / {stream_arm(data)} / {_cap_label(data.get('cap'))}"
+                for event in events:
+                    before = event.get("scores_before") or {}
+                    after = event.get("scores_after") or {}
+                    end = event.get("scores_at_end") or {}
+                    tasks = [t for t in event.get("affected_tasks") or [] if before.get(t) is not None]
+                    retain = lambda post, t: criteria.task_retention(post, before[t], zero.get(t))   # noqa: E731
+                    rows.setdefault(name, []).append({
+                        "seed": run.seed, "step": event.get("step"), "kind": event.get("kind", criteria.COMPRESS),
+                        "kept": event.get("kept"), "merged": event.get("merged"),
+                        "arriving_task": event.get("arriving_task"), "affected_tasks": event.get("affected_tasks"),
+                        "scores_before": before, "scores_after": after, "scores_at_end": end,
+                        "retention_after": _mean(retain(after[t], t) for t in tasks if t in after),
+                        "retention_at_end": _mean(retain(end[t], t) for t in tasks if t in end),
+                        "fusion_wall_seconds": event.get("fusion_wall_seconds")})
+        out[backbone] = {name: {"n_events": len(events), "events": events,
+                                "mean_retention_after": _mean(e["retention_after"] for e in events
+                                                              if e["retention_after"] is not None),
+                                "mean_retention_at_end": _mean(e["retention_at_end"] for e in events
+                                                               if e["retention_at_end"] is not None)}
+                         for name, events in sorted(rows.items())}
+    return {"by_backbone": out, "note": ("retention = affected task's score / its score before the event (share of the "
+                                         "gain over zero-shot for an interval-scale task), right after the event and "
+                                         "at the end of the stream")}
 
 
 # --------------------------------------------------------------------------------------
@@ -635,12 +756,16 @@ def federated(runs: Sequence[Run], *, resamples: int) -> dict[str, Any]:
             reference = finals.get((name, FEDERATED_REFERENCE)) or {}
             for other in ("fedavg_lora", FEDERATED_REFERENCE):
                 if (name, other) in finals:
+                    # The clients of a setting are scored on each task's one shared TEST set: pairs of one
+                    # task are resampled together, not as independent observations (D-037).
                     out.setdefault(name, {})[other] = paired("gated", other, _scaled(mine, reference),
                                                              _scaled(finals[(name, other)], reference),
-                                                             resamples=resamples, min_seeds=threshold)
+                                                             resamples=resamples, min_seeds=threshold,
+                                                             cluster_of=lambda key: key[0].split("/", 1)[1])
         comparisons[backbone] = out
     return {"tables": tables, "comparisons": comparisons, "failures": failures,
-            "scale": f"(final score - other arm's) / |{FEDERATED_REFERENCE} arm's| per (client/task, seed)"}
+            "scale": f"(final score - other arm's) / |{FEDERATED_REFERENCE} arm's| per (client/task, seed); "
+                     "bootstrap resamples tasks (each with all its clients and seeds)"}
 
 
 # --------------------------------------------------------------------------------------
@@ -667,6 +792,7 @@ def build_report(root: Path, *, run_mode: str, resamples: int = BOOTSTRAP,
         "reuse_gate": lambda: reuse_gate(included),
         "utility": lambda: utility(included),
         "streams": lambda: streams(included, resamples=resamples),
+        "compression": lambda: compression(included),
         "federated": lambda: federated(included, resamples=resamples),
         "costs": lambda: costs(included),
     }
@@ -691,12 +817,17 @@ def _fmt_cmp(row: Mapping[str, Any] | None, scale: float = 1.0, digits: int = 3)
     if not row:
         return "—"
     if "refused" in row:
-        return f"refused ({row['n_pairs']} pairs, < 3 seeds)"
+        pairs = f"{row['n_pairs']} pairs, " if "n_pairs" in row else ""
+        return f"refused ({pairs}{row['refused']})"
     return (f"{row['mean_difference'] * scale:+.{digits}f} [{row['ci_low'] * scale:+.{digits}f}, "
             f"{row['ci_high'] * scale:+.{digits}f}], d={row['effect_size_d']:.2f}, n={row['n_pairs']}")
 
 
 MB = 1 / 2**20
+
+
+def _num(value: float | None, digits: int = 3) -> str:
+    return "—" if value is None else f"{value:.{digits}f}"
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
@@ -716,6 +847,9 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                   "| Backbone | Quality Δ (share of CREATE) [95 % CI] | TOST 90 % CI | Equivalent (±0.02) | Bytes Δ (MB) [95 % CI] |",
                   "|---|---|---|---|---|"]
         for backbone, comp in phase["comparisons"].items():
+            if "refused" in comp:
+                lines.append(f"| {backbone} | refused ({comp['refused']}) | — | — | — |")
+                continue
             primary = comp.get("primary") or {}
             quality = primary.get("quality") or {}
             tost = quality.get("tost") or {}
@@ -748,12 +882,45 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             for cap, arms in caps.items():
                 comp = ((stream.get("comparisons") or {}).get(backbone) or {}).get(cap) or {}
                 lines += ["", f"## Stream — {backbone}, order {order}, {cap}", "",
-                          "| Arm | Final MB | Mean final score | Mean forgetting | amaun_v2 − arm (random order) |",
-                          "|---|---|---|---|---|"]
+                          "| Arm | Final MB | Mean final score | Mean forgetting | Training h | amaun_v2 − arm (random order) |",
+                          "|---|---|---|---|---|---|"]
                 for arm, cell in arms.items():
                     lines.append(f"| {arm} | {_fmt(cell.get('final_repository_bytes'), MB, 1)} | "
                                  f"{_fmt(cell.get('mean_final_score'))} | {_fmt(cell.get('mean_forgetting'))} | "
+                                 f"{_fmt(cell.get('training_seconds'), 1 / 3600, 2)} | "
                                  f"{_fmt_cmp(comp.get(arm)) if order == 'random' else '—'} |")
+    events = (report.get("compression") or {}).get("by_backbone") or {}
+    for backbone, streams_ in events.items():
+        for name, data in streams_.items():
+            lines += ["", f"## Compression events — {backbone}, {name}", "",
+                      f"{data['n_events']} event(s); mean retention of the affected tasks right after "
+                      f"{_num(data['mean_retention_after'])}, at the end {_num(data['mean_retention_at_end'])}.", "",
+                      "| Seed | Step | Kind | Kept | Merged / arriving | Affected tasks | Retention after | Retention at end |",
+                      "|---|---|---|---|---|---|---|---|"]
+            for e in data["events"]:
+                lines.append(f"| {e['seed']} | {e['step']} | {e['kind']} | {e['kept']} | "
+                             f"{e['merged']} / {e['arriving_task']} | {', '.join(e['affected_tasks'] or [])} | "
+                             f"{_num(e['retention_after'])} | {_num(e['retention_at_end'])} |")
+    utility_rows = report.get("utility") or {}
+    if utility_rows and "error" not in utility_rows:
+        lines += ["", "## Utility model", "",
+                  "| Backbone | Selected | OOF decision accuracy (selected model) | Nested both-roles accuracy (unbiased) | Nested FUSE rate |",
+                  "|---|---|---|---|---|"]
+        for backbone, row in utility_rows.items():
+            lines.append(f"| {backbone} | {row.get('selected_model')} | {_fmt(row.get('selected_oof_decision_accuracy'))} | "
+                         f"{_fmt(row.get('nested_thresholded_decision_accuracy'))} | {_fmt(row.get('nested_fuse_rate'))} |")
+    cost_rows = report.get("costs") or {}
+    if cost_rows and "error" not in cost_rows:
+        for backbone, row in cost_rows.items():
+            lines += ["", f"## Wall time and memory — {backbone}", "", "| Phase | Hours | Projected hours |", "|---|---|---|"]
+            for phase, cell in row.get("hours_per_phase", {}).items():
+                lines.append(f"| {phase} | {_fmt(cell, digits=2)} | "
+                             f"{_fmt((row.get('projected_hours_per_phase') or {}).get(phase), digits=2)} |")
+            lines += ["", "| Action | Mean seconds | Peak GiB |", "|---|---|---|"]
+            for action, cell in row.get("per_action", {}).items():
+                peak = cell.get("peak_gib_max")
+                lines.append(f"| {action} | {_fmt(cell.get('mean_seconds'), digits=1)} | "
+                             f"{'—' if peak is None else f'{peak:.1f}'} |")
     fed = report.get("federated") or {}
     for backbone, settings in (fed.get("tables") or {}).items():
         for name, arms in settings.items():

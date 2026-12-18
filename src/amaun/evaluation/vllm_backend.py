@@ -19,11 +19,13 @@ pinned environment is untouched.  This module needs only the standard library to
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
 import shutil
 import time
+import uuid
 import urllib.error
 import urllib.request
 from collections import OrderedDict
@@ -126,7 +128,14 @@ class VLLMClient:
         self.config = config
         self.target_modules = list(target_modules)
         self.base_model = base_model
-        self.loaded: OrderedDict[str, str] = OrderedDict()      # name -> path, least recently used first
+        #: name -> export path (None: loaded by an earlier client), least recently used first.
+        self.loaded: OrderedDict[str, str | None] = OrderedDict()
+        #: This client's own export directory under ``adapter_dir`` (review 1.3): concurrent jobs share
+        #: ``adapter_dir``, and the same adapter content (the zero delta of every timing probe, say)
+        #: has the same name in each, so one job's export or LRU clean-up must never touch another's.
+        self.export_root = Path(config.adapter_dir).resolve() / f"client-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        atexit.register(shutil.rmtree, self.export_root, True)
+        self._synced = False
 
     def _post(self, path: str, payload: Mapping[str, Any]) -> Any:
         request = urllib.request.Request(self.config.base_url + path, data=json.dumps(payload).encode(),
@@ -151,10 +160,29 @@ class VLLMClient:
             models = json.loads(response.read().decode()).get("data") or []
         return next((m.get("root") for m in models if m.get("id") == self.config.served_model), None)
 
+    def sync_loaded(self) -> list[str]:
+        """Adopt the LoRA adapters the server already holds (a server reused across runs, review 1.3),
+        so the LRU count matches the server's ``--max-loras`` slots and an adapter already loaded under
+        its content name is reused, not loaded twice.  Their files belong to whoever exported them."""
+        try:
+            with urllib.request.urlopen(self.config.base_url + "/v1/models", timeout=10) as response:
+                models = json.loads(response.read().decode()).get("data") or []
+        except Exception:
+            return []
+        adopted = [m["id"] for m in models
+                   if m.get("id") and m["id"] != self.config.served_model and m.get("parent") == self.config.served_model]
+        for name in adopted:
+            self.loaded.setdefault(name, None)
+        self._synced = True
+        return adopted
+
     def adapter_name(self, delta: AdapterDelta | None) -> str:
         """The served name for ``delta`` (None = the backbone), loading it if needed (LRU)."""
         if delta is None:
             return self.config.served_model
+        if not self._synced:
+            self.sync_loaded()
+            self._synced = True
         name = "a" + delta.content_hash()[:20]
         if name in self.loaded:
             self.loaded.move_to_end(name)
@@ -164,9 +192,10 @@ class VLLMClient:
             self._post("/v1/unload_lora_adapter", {"lora_name": old})
             # The server read the files when it loaded them; a run scores hundreds of adapters
             # (130-270 MB each on the 8B backbones), so the export goes with its last use.
-            shutil.rmtree(old_path, ignore_errors=True)
+            if old_path is not None:
+                shutil.rmtree(old_path, ignore_errors=True)
         # Absolute: the server resolves ``lora_path`` against its own working directory, not ours.
-        path = export_peft(delta, Path(self.config.adapter_dir).resolve() / name, target_modules=self.target_modules,
+        path = export_peft(delta, self.export_root / name, target_modules=self.target_modules,
                            base_model=self.base_model)
         self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(path)})
         self.loaded[name] = str(path)

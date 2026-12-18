@@ -447,11 +447,22 @@ class BackboneCache:
     """
 
     _resident: LoadedBackbone | None = None
-    _key: tuple[str, str, str] | None = None
+    _key: tuple[str, ...] | None = None
+
+    @staticmethod
+    def key_for(cfg: ResolvedConfig) -> tuple[str, ...]:
+        """Everything that makes two loads different backbones (review 4): the model and its pinned
+        revision, the dummy architecture (all dummy models share the id "dummy"), the quantisation and
+        dtype, the run mode and the device."""
+        backbone = cfg.backbone
+        quantization = getattr(backbone, "quantization", None)
+        return (cfg.run_mode.value, str(backbone.model_id), str(backbone.name), str(backbone.revision),
+                str(getattr(backbone, "dummy_architecture", None)), str(getattr(quantization, "value", quantization)),
+                str(backbone.dtype), str(cfg.device))
 
     @classmethod
     def get(cls, cfg: ResolvedConfig, *, strict_no_duplicate: bool = False) -> LoadedBackbone:
-        key = (cfg.run_mode.value, str(cfg.backbone.model_id), cfg.device)
+        key = cls.key_for(cfg)
         if cls._resident is not None and cls._key == key:
             return cls._resident
         if cls._resident is not None:

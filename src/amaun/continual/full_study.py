@@ -313,6 +313,10 @@ class FullStudy(DecisionStudy):
                                       scorers=self.final_evaluator.scorers)
 
         if self.ckpt.resumed:
+            # Failures of phases already done are part of the run's record (review 3.3); those of an
+            # unfinished phase are dropped, since that phase reruns its failed units.
+            self.failures = [f for f in self.ckpt.state.get("failures", [])
+                             if self.ckpt.phase_done(str(f.get("phase")))] + list(self.failures)
             self.repository = AdapterRepository.load(
                 tracker.paths.adapters, backbone_fingerprint=backbone.fingerprint,
                 journal_path=tracker.paths.repository_events)
@@ -456,15 +460,17 @@ class FullStudy(DecisionStudy):
                 batch_size=int(self.cfg.get("training.batch_size")))
         return cache[key]
 
-    def _retention(self, old: AdapterEntry, kd: KDConfig) -> list:
-        """KD ``D_rep`` -- none at all when the KD term is off (item 2)."""
+    def _retention(self, old: AdapterEntry, kd: KDConfig, *, per_task: int | None = None,
+                   tasks: Sequence[str] | None = None) -> list:
+        """KD ``D_rep`` -- none at all when the KD term is off (item 2).  ``tasks`` (default: every
+        task ``old`` serves) and ``per_task`` (default: ``retention_examples`` spread over them)."""
         if not kd.enabled or kd.lam == 0.0 or kd.retention_examples <= 0:
             return []
         limit = int(kd.retention_examples)
-        tasks = [t for t in old.metadata.tasks_served if t in self.tasks]
+        tasks = [t for t in (old.metadata.tasks_served if tasks is None else tasks) if t in self.tasks]
         if not tasks:
             return []
-        per_task = max(1, -(-limit // len(tasks)))
+        per_task = per_task or max(1, -(-limit // len(tasks)))
         batches = []
         for task_id in tasks:
             task = self.tasks[task_id]
@@ -477,15 +483,30 @@ class FullStudy(DecisionStudy):
         return batches
 
     def _fuse_with(self, variant: FusionVariant, old: AdapterEntry, new_delta: AdapterDelta,
-                   new_task_id: str, fused_id: str) -> tuple[AdapterDelta, dict[str, Any]]:
-        """Fusion + KD of ``(old, new_delta)`` under one fusion-grid variant."""
+                   new_task_id: str, fused_id: str, *,
+                   new_protected: Sequence[str] = ()) -> tuple[AdapterDelta, dict[str, Any]]:
+        """Fusion + KD of ``(old, new_delta)`` under one fusion-grid variant.
+
+        ``new_protected``: other tasks ``new_delta`` already serves (Study 2's COMPRESS of a fused
+        adapter, review 2.5).  ``new_task_id`` gives the CE term as registered (D-032); these tasks
+        get KD with ``new_delta`` as their teacher, as ``old``'s tasks get it with ``old``, the
+        retention budget spread over every protected task.  Empty: Algorithm 2 unchanged."""
         new_task = self.tasks[new_task_id]
         loader = GuardedLoader(
             trainer_guard(self.splits[new_task_id]), SplitName.TRAIN, new_task, self.backbone.tokenizer,
             BatchPlan(batch_size=self.runner.train_cfg.batch_size, shuffle=True, seed=self.cfg.seed),
         )
         task_batches = list(itertools.islice(iter(loader), max(1, variant.fusion.steps)))
-        retention = self._retention(old, variant.kd)
+        extra_tasks = [t for t in dict.fromkeys(new_protected) if t != new_task_id and t in self.tasks]
+        extra_teachers: list = []
+        if extra_tasks:
+            old_tasks = [t for t in old.metadata.tasks_served if t in self.tasks]
+            per_task = max(1, -(-int(variant.kd.retention_examples) // max(1, len(old_tasks) + len(extra_tasks))))
+            retention = self._retention(old, variant.kd, per_task=per_task)
+            extra = self._retention(old, variant.kd, per_task=per_task, tasks=extra_tasks)
+            extra_teachers = [(new_delta, extra)] if extra else []
+        else:
+            retention = self._retention(old, variant.kd)
         if self.backbone.device == "cuda":
             torch.cuda.reset_peak_memory_stats()
         self.monitor.record(f"fuse:{fused_id}:before")
@@ -495,9 +516,10 @@ class FullStudy(DecisionStudy):
             kd_cfg=variant.kd, fused_adapter_id=fused_id, default_rank=self.runner.lora_spec.r,
             gradient_checkpointing=self._fusion_checkpointing(),
             output_loss_chunk=self._output_loss_chunk(),
+            extra_teachers=extra_teachers,
         )
         peak = memory_snapshot(self.backbone.device, label=f"fuse:{fused_id}").get("gpu_peak_allocated_bytes")
-        del task_batches, retention
+        del task_batches, retention, extra_teachers
         cleanup(self.backbone.device)
         self.monitor.record(f"fuse:{fused_id}:after")
         payload = record.as_dict()
@@ -1190,6 +1212,10 @@ class FullStudy(DecisionStudy):
         return {"score": self._measure(temp_delta, task_id, split=SplitName.SUPPORT, n=n,
                                        label=f"probe:{task_id}:temp")["primary_score"]}
 
+    def interval_scale(self, task_id: str) -> bool:
+        """Whether the task's primary metric is on an interval scale (D-027: judged by gain over zero-shot)."""
+        return self.tasks[task_id].primary_score in criteria.INTERVAL_SCALE_METRICS
+
     def cap_aware(self, *, task_id: str, backbone: Mapping[str, float], temp: Mapping[str, float],
                   vectors: Mapping[str, FeatureVector], pair_prediction: Any = None) -> dict[str, Any] | None:
         """C3: amaun_v2's choice at the cap from the frozen utility model's heads (FR-S3.1).
@@ -1205,7 +1231,7 @@ class FullStudy(DecisionStudy):
         return criteria.cap_aware_choice(
             backbone_score=backbone["score"], temp_score=temp["score"],
             best_host=(host, heads[host]["primary_score"], heads[host]["forgetting"]),
-            best_pair=pair_prediction)
+            best_pair=pair_prediction, interval_scale=self.interval_scale(task_id))
 
     def decide(self, *, task_id: str, task_index: int, temp_delta: AdapterDelta,
                candidates: Sequence[AdapterEntry], policies: Sequence[str], log_as: str) -> dict[str, Any]:
@@ -1213,17 +1239,23 @@ class FullStudy(DecisionStudy):
         if not candidates:
             return {"decisions": {p: {"option": criteria.CREATE, "reason": "repository empty"} for p in policies},
                     "probes": None}
+        started = time.perf_counter()
         probes = self.probes(task_id, candidates)
         backbone, cand = probes["backbone"], probes["candidates"]
         gate = None
         if self.reuse_gate is not None and any(p in policies for p in GATE_POLICIES):
             gate = self.reuse_gate.decide(probes["gate_features"], run_mode=self.cfg.run_mode.value)
         temp_probe = self.temp_probe(task_id, temp_delta) if "amaun_v2" in policies else None
+        probed = time.perf_counter()
         vectors: dict[str, FeatureVector] = {}
         if any(p in policies for p in (*UTILITY_POLICIES, "fixed_rule", "always_merge")):
             contexts = self.runner._build_contexts(task_id, task_index, temp_delta, candidates=list(candidates))
             vectors = {cid: self.runner.extractor.extract(ctx) for cid, ctx in contexts.items()}
             del contexts
+        # R3-7: what deciding costs (SUPPORT probes are cached across policies and phases, so a later
+        # decision on the same adapters can cost less than the first).
+        timing = {"probes_seconds": probed - started, "features_seconds": time.perf_counter() - probed,
+                  "n_candidates": len(candidates)}
         utilities: dict[str, dict[str, float] | None] = {}
         for family in ("amaun", "amaun_v0"):
             frozen = self.models.get(family)
@@ -1252,7 +1284,8 @@ class FullStudy(DecisionStudy):
                 if policy == "amaun_v2":
                     decision = criteria.amaun_v2_order(
                         reuse_choice=reuse, backbone=backbone, temp=temp_probe, utilities=scores,
-                        tau_u=frozen.thresholds.tau_u, equivalence=self.full.equivalence)
+                        tau_u=frozen.thresholds.tau_u, equivalence=self.full.equivalence,
+                        interval_scale=self.interval_scale(task_id))
                     if decision["option"] == criteria.CREATE:
                         capped = self.cap_aware(task_id=task_id, backbone=backbone, temp=temp_probe,
                                                 vectors=vectors)
@@ -1299,8 +1332,8 @@ class FullStudy(DecisionStudy):
             self.tracker.log_decision(task_id=task_id, task_index=task_index, strategy=policy, study=log_as,
                                       option=decision.get("option"), reason=decision.get("reason"),
                                       fallback=decision.get("fallback"))
-        return {"decisions": decisions, "probes": {"backbone": backbone, "candidates": cand,
-                                                   **({"temp": temp_probe} if temp_probe else {})},
+        return {"decisions": decisions, "timing": timing,
+                "probes": {"backbone": backbone, "candidates": cand, **({"temp": temp_probe} if temp_probe else {})},
                 "gate": gate.as_dict() if gate is not None else None, "utilities": utilities,
                 "prescreen": prescreen,
                 "features": {cid: {"values": v.as_dict(), "missing": list(v.missing)} for cid, v in vectors.items()}}
@@ -1359,8 +1392,11 @@ class FullStudy(DecisionStudy):
         # 3. TEST: the measured option set.
         probes = decided["probes"]
         top = criteria.top_k_by_loss_gain(probes["candidates"], probes["backbone"]["loss"], self.fuse_k(len(candidates)))
-        chosen_fuse = sorted({d["option"].partition(":")[2] for d in decisions.values()
-                              if d.get("option") and d["option"].startswith("FUSE:")})
+        # Every FUSE a policy may execute: its choice, and a cap-aware policy's choice at the cap
+        # (``at_cap_option``, amaun_v2), which under the FUSE fallback can lie outside the top k (review 3.1).
+        chosen_fuse = sorted({option.partition(":")[2] for d in decisions.values()
+                              for option in (d.get("option"), d.get("at_cap_option"))
+                              if option and option.startswith("FUSE:")})
         fuse_set = list(dict.fromkeys(top + chosen_fuse))
         keys = [criteria.CREATE, criteria.BACKBONE] + [f"REUSE:{e.adapter_id}" for e in candidates] + \
                [f"FUSE:{c}" for c in fuse_set]
@@ -1375,8 +1411,8 @@ class FullStudy(DecisionStudy):
                 cleanup(self.backbone.device)
         unmeasured = sorted({e.adapter_id for e in candidates} - set(fuse_set))
         unmeasured_chosen = [p for p, d in decisions.items()
-                             if d.get("option") and d["option"].startswith("FUSE:")
-                             and d["option"].partition(":")[2] in unmeasured]
+                             for option in (d.get("option"), d.get("at_cap_option"))
+                             if option and option.startswith("FUSE:") and option.partition(":")[2] in unmeasured]
         if unmeasured_chosen:
             raise PreconditionError(f"{task_id}: policies {unmeasured_chosen} chose an unmeasured FUSE option")
 
@@ -1390,7 +1426,8 @@ class FullStudy(DecisionStudy):
             "task_id": task_id, "kind": spec.kind, "related_to": spec.related_to,
             "temporary_adapter": {k: v for k, v in temp["record"].items() if k != "loss_trajectory"},
             "eligibility": {**eligibility, "examples": n_val, "metric": temp_val["primary_score_name"]},
-            "decisions": decisions, "probes": probes, "reuse_gate": decided["gate"],
+            "decisions": decisions, "decision_timing": decided.get("timing"), "probes": probes,
+            "reuse_gate": decided["gate"],
             "utilities": decided["utilities"], "prescreen": decided["prescreen"], "features": decided["features"],
             "measured_fuse_set": {"top_k_by_probe_loss_gain": top, "chosen_by_policies": chosen_fuse,
                                   "not_measured": unmeasured, "no_policy_chose_an_unmeasured_option": True},
@@ -1609,6 +1646,7 @@ class FullStudy(DecisionStudy):
             if phase == "P0" and not result["ok"]:
                 summary["aborted"] = "preflight failed: see decision_study/preflight_full.json; nothing was run"
                 break
+            self.ckpt.state["failures"] = list(self.failures)       # survives a resume (review 3.3)
             self.ckpt.save_unit(f"phase:{phase}", result, elapsed=self._elapsed())
             self.ckpt.mark_phase(phase, elapsed=self._elapsed())
         if "aborted" not in summary:
@@ -1622,3 +1660,8 @@ class FullStudy(DecisionStudy):
         summary["resumes"] = self.ckpt.resumes
         self._finish(summary)
         return summary
+
+    def _phase_durations(self) -> dict[str, float]:
+        """Wall seconds per phase over every session of the run (review 3.3): a resumed run's own clock
+        holds only this session's phases, so the checkpoint's cumulative ``phase_seconds`` wins."""
+        return {**super()._phase_durations(), **self.ckpt.state.get("phase_seconds", {})}

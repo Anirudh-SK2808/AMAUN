@@ -54,10 +54,21 @@ class ExperimentTracker:
         self._counters: dict[str, int] = {}
 
     # -- lifecycle ---------------------------------------------------------------
-    def start(self) -> "ExperimentTracker":
-        """Write ``config_used.json`` and ``provenance.json`` (idea.md S0.1.1)."""
+    def start(self, *, resume: bool = False) -> "ExperimentTracker":
+        """Write ``config_used.json`` and ``provenance.json`` (idea.md S0.1.1).
+
+        ``resume``: a session continuing a run keeps the run's first ``config_used.json`` and
+        ``provenance.json`` (the guards have checked its config hash) and appends its own provenance
+        to ``provenance_sessions.jsonl``, so no session overwrites what the first one recorded."""
         from amaun.utils.provenance import collect_provenance
 
+        if resume and self.paths.config_used.exists():
+            target = self.paths.root / "provenance_sessions.jsonl"
+            assert_write_allowed(target, self.cfg.run_mode)
+            with target.open("a") as handle:
+                handle.write(json.dumps({"ts_utc": datetime.now(timezone.utc).isoformat(),
+                                         **_jsonable(collect_provenance())}) + "\n")
+            return self
         self._write_json(self.paths.config_used, self.cfg.to_config_used())
         self._write_json(self.paths.provenance, collect_provenance())
         return self

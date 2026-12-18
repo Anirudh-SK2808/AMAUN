@@ -74,6 +74,7 @@ class FusedLoRALinear(nn.Module):
         trainable_component_indices: Sequence[int] = (),
         shared_logit: nn.Parameter | None = None,
         init_value: float = 0.5,
+        lora_dropout: float = 0.0,
     ) -> None:
         super().__init__()
         if not components:
@@ -100,6 +101,11 @@ class FusedLoRALinear(nn.Module):
         dtype = torch.float32   # coefficients and factors in fp32 for stable alpha gradients
 
         self.trainable_indices = tuple(sorted(set(trainable_component_indices)))
+        # LoRA dropout on the input of the *trainable* components only, in training mode, as PEFT
+        # applies it to an adapter being trained (``lora_B(lora_A(dropout(x)))``).  0 (the default)
+        # is AMAUN's fusion, unchanged; the continual-LoRA baselines train their new branch with the
+        # LoRA spec's dropout, as every AMAUN adapter is trained (review 2.7, arm parity).
+        self.lora_dropout = nn.Dropout(float(lora_dropout)) if lora_dropout else None
         self.scalings: list[float] = []
         for index, component in enumerate(components):
             a = component.A.detach().clone().to(device=device, dtype=dtype)
@@ -146,15 +152,22 @@ class FusedLoRALinear(nn.Module):
     def component_B(self, index: int) -> torch.Tensor:
         return getattr(self, f"lora_B_{index}")
 
+    def component_inputs(self, x_work: torch.Tensor):
+        """``index -> input`` for the components: the trainable ones see LoRA dropout in training mode."""
+        dropped = (self.lora_dropout(x_work) if self.lora_dropout is not None and self.training
+                   and self.trainable_indices else None)
+        return lambda index: dropped if dropped is not None and index in self.trainable_indices else x_work
+
     # -- forward -----------------------------------------------------------------
     def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         out = self.base(x, *args, **kwargs)
         coefficients = self.alpha()
         work_dtype = self.component_A(0).dtype
         x_work = x.to(work_dtype)
+        inputs = self.component_inputs(x_work)
         delta = None
         for index in range(self.num_components):
-            inner = torch.nn.functional.linear(x_work, self.component_A(index))
+            inner = torch.nn.functional.linear(inputs(index), self.component_A(index))
             # The coefficient scales the rank-r intermediate, not the d_out-wide term: by
             # linearity (c * h) @ B^T == c * (h @ B^T), but the multiply's backward then saves
             # an [.., r] tensor instead of an [.., d_out] fp32 one per component.  At batch 4 x

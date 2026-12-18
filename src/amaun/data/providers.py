@@ -257,6 +257,7 @@ def huggingface_pool(
         row_adapter_options=options,
         required_fields=required_fields,
         shuffle_key=shuffle_key if shuffle_key and shuffle_key != spec.task_id else None,
+        data_seed=int(data_seed) if sampling == "shuffled_buffer" else None,
     )
     snapshot_path = (
         snapshots.path_for(cache_dir, spec.task_id, snapshot_spec) if cache_dir else None

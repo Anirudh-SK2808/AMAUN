@@ -272,6 +272,14 @@ class MergedWeights:
         self.modules = dict(iter_lora_modules(model, adapter_name))
         if not self.modules:
             raise AdapterError("MergedWeights needs a model with LoRA layers")
+        # A quantised base (NF4, INT8) stores packed integers: ``W + dW`` cannot be written into it
+        # and copied back exactly.  Refused here rather than corrupting the backbone on first use.
+        unmergeable = sorted(key for key, module in self.modules.items()
+                             if not torch.is_floating_point(module.base_layer.weight)
+                             or type(module.base_layer.weight).__name__ in ("Params4bit", "Int8Params"))
+        if unmergeable:
+            raise AdapterError(f"evaluation.merged_weights needs floating-point base weights; "
+                               f"{len(unmergeable)} adapted module(s) are quantised (e.g. {unmergeable[0]})")
         self._pristine: dict[str, torch.Tensor] | None = None
 
     def _snapshot(self) -> dict[str, torch.Tensor]:
@@ -285,6 +293,13 @@ class MergedWeights:
         return self._pristine
 
     def _merge(self, delta: AdapterDelta) -> None:
+        stray = sorted(set(delta.layers) - set(self.modules))
+        if stray:
+            raise AdapterError(f"{delta.adapter_id} adapts {len(stray)} module(s) the backbone has no LoRA "
+                               f"layer for (e.g. {stray[0]}); merging it would score a different adapter")
+        if not set(delta.layers) & set(self.modules):
+            raise AdapterError(f"{delta.adapter_id} shares no module with the backbone's LoRA layers; "
+                               "merging it would silently score the plain backbone")
         pristine = self._snapshot()
         with torch.no_grad():
             for key, module in self.modules.items():
@@ -314,7 +329,11 @@ class MergedWeights:
         def context():
             merged = delta is not None
             if merged:
-                self._merge(delta)
+                try:
+                    self._merge(delta)
+                except BaseException:
+                    self.restore()        # a merge that failed part-way must not leave W + dW behind
+                    raise
             # The layers' own bypass flag (a LoRA layer with it set computes ``base_layer(x)``).
             # Not ``PeftModel.disable_adapter()``: that also resets every LoRA parameter's
             # ``requires_grad``, which fails on inference tensors and is not ours to change here.
@@ -377,6 +396,17 @@ def forget_injection(model: Any) -> None:
     _INJECTIONS.pop(id(model), None)
 
 
+def lora_a_bound(fan_in: int) -> float:
+    """The uniform bound of a LoRA ``A`` factor at initialisation: ``sqrt(6 / fan_in)``.
+
+    This is Kaiming-uniform with ``a = 0`` (gain sqrt(2)), *not* PEFT's ``a = sqrt(5)``
+    (bound ``1 / sqrt(fan_in)``, a factor sqrt(6) ~ 2.45 smaller).  It is what every AMAUN adapter
+    of Study 1 and Study 2 was initialised with (an earlier comment here wrongly said ``a=sqrt(5)``);
+    B starts at zero, so the adapter's output is zero at step 0 either way.  The continual-LoRA
+    baselines use the same bound so every arm starts alike (review 2.7)."""
+    return math.sqrt(6.0 / max(1, int(fan_in)))
+
+
 def reset_lora_parameters(model: Any, *, seed: int, adapter_name: str = "default") -> int:
     """Re-initialise the LoRA factors to LoRA's initial condition, under ``seed``.
 
@@ -401,7 +431,7 @@ def reset_lora_parameters(model: Any, *, seed: int, adapter_name: str = "default
             a_weight = module.lora_A[adapter_name].weight
             b_weight = module.lora_B[adapter_name].weight
             fan_in = a_weight.shape[1]
-            bound = math.sqrt(6.0 / max(1, fan_in))   # Kaiming-uniform with a=sqrt(5)
+            bound = lora_a_bound(fan_in)
             sample = torch.empty(a_weight.shape, dtype=torch.float32).uniform_(
                 -bound, bound, generator=generator
             )

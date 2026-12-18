@@ -183,7 +183,7 @@ def test_the_gradient_probe_gives_the_same_gradients_with_the_memory_rule(name):
 def test_study2_switches_the_probe_rule_on_and_adds_the_probe_preflight():
     from amaun.continual.decision_study import DecisionStudy
     assert DecisionStudy._extra_preflight_checks(SimpleNamespace()) == ()
-    assert Study2._extra_preflight_checks(SimpleNamespace()) == ("probe_step",)
+    assert Study2._extra_preflight_checks(SimpleNamespace()) == ("probe_step", "eval_loss_step")
     runner_source = (ROOT / "src/amaun/continual/runner.py").read_text()
     assert "self.probe_checkpointing = False" in runner_source and "self.probe_loss_chunk: int | None = None" in runner_source
 
@@ -224,6 +224,7 @@ def test_gate_draws_take_fuse_from_the_utilities_when_the_main_decision_stopped_
         reuse_gate=SimpleNamespace(decide=lambda f, run_mode: SimpleNamespace(fired=False, adapter_id=None)),
         models={"amaun": SimpleNamespace(thresholds=SimpleNamespace(tau_u=0.5))},
         _family=FullStudy._family,
+        interval_scale=lambda task_id: False,
     )
     decided = {"decisions": {"amaun_v2": {"option": "BACKBONE", "step": 2}},
                "utilities": {"amaun": {"seed-sum": 0.9, "seed-qa": 0.2}}}

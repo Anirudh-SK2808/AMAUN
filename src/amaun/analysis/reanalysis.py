@@ -67,6 +67,31 @@ def eligible_tasks(run: Path) -> list[str]:
     return [t for t, p in evaluation_payloads(run).items() if p["eligibility"]["status"] == "eligible"]
 
 
+def run_criteria(run: Path) -> dict[str, Any]:
+    """The run's own judgement settings (``full_study.criteria``), so a replayed decision is judged
+    exactly as Phase 5 judged it (review 3.5): equivalence, forgetting, and the cost basis."""
+    config = _load(run / "config_used.json").get("config") or {}
+    crit = ((config.get("full_study") or {}).get("criteria") or {})
+    return {"equivalence": float(crit.get("equivalence", criteria.EQUIVALENCE)),
+            "forgetting": float(crit.get("forgetting", criteria.FORGETTING)),
+            "cost_basis": str(crit.get("cost_basis", "adapters"))}
+
+
+def task_scale(payload: Mapping[str, Any]) -> tuple[float, float]:
+    """``(offset, scale)`` putting one task's scores in units of CREATE's quality (review 2.3):
+    ``(score - offset) / scale``, so differences are ``difference / scale``.  Ratio-scale metrics:
+    ``(0, |CREATE|)``.  Interval-scale metrics (D-027): ``(zero-shot, CREATE - zero-shot)``, the share
+    of CREATE's gain over the backbone on the same TEST examples; with no gain, ``|CREATE|`` (sign-safe,
+    as :func:`criteria.gain_retention`)."""
+    options = payload["options"]
+    create = float(options["CREATE"]["new_task_score"])
+    if options["CREATE"].get("new_task_metric") in criteria.INTERVAL_SCALE_METRICS and "BACKBONE" in options:
+        zero_shot = float(options["BACKBONE"]["new_task_score"])
+        if create - zero_shot > 0:
+            return zero_shot, create - zero_shot
+    return 0.0, (abs(create) if create else 1.0)
+
+
 # --------------------------------------------------------------------------------------
 # B1 -- which rule decided
 # --------------------------------------------------------------------------------------
@@ -80,12 +105,14 @@ def _source(decision: Mapping[str, Any], *, v2: bool) -> str:
             return "empty repository (CREATE)"
         if "reuse evidence" in reason:
             step = 1
-        elif "backbone" in reason and "probe" in reason or "backbone support" in reason:
+        elif option == criteria.BACKBONE and ("backbone" in reason and "probe" in reason or "backbone support" in reason):
             step = 2 if v2 else 1
         elif "tau_u" in reason or "u=" in reason:
             step = (3 if v2 else 2) if option.startswith("FUSE") else (4 if v2 else 3)
     if option.startswith("REUSE") and step == 1:
         return "reuse gate (before training)"
+    if option.startswith("REUSE"):
+        return "probe rule: reuse stored adapter"
     if option == criteria.BACKBONE:
         return ("BACKBONE rule vs the temporary adapter" if v2 else "probe rule: backbone vs best stored adapter")
     if option.startswith("FUSE"):
@@ -156,7 +183,7 @@ def per_task_intervals(run: Path, *, policy: str = POLICY, reference: str = "alw
         payload = evaluation_payloads(run)[task]
         rows = payload["policy_outcomes"][cap]["policies"]
         mine, ref = rows.get(policy, {}).get("executed"), rows.get(reference, {}).get("executed")
-        if not mine or not ref:
+        if not mine or not ref or mine not in payload["options"] or ref not in payload["options"]:
             continue
         a, b = payload["options"][mine]["per_example"], payload["options"][ref]["per_example"]
         diffs = [x - y for x, y in zip(a, b)]
@@ -166,47 +193,62 @@ def per_task_intervals(run: Path, *, policy: str = POLICY, reference: str = "alw
     return out
 
 
+def _stratified(per_task: Mapping[str, Sequence[float]], rng: random.Random, *, resample_tasks: bool) -> float:
+    """One bootstrap draw of the equal-weight mean over tasks: examples resampled *within* each task
+    (and, with ``resample_tasks``, the tasks themselves first)."""
+    tasks = list(per_task)
+    drawn = [tasks[rng.randrange(len(tasks))] for _ in tasks] if resample_tasks else tasks
+    means = []
+    for task in drawn:
+        values = per_task[task]
+        means.append(sum(values[rng.randrange(len(values))] for _ in values) / len(values))
+    return sum(means) / len(means)
+
+
 def normalised_pooled(run: Path, *, policy: str = POLICY, reference: str = "always_separate", cap: str = "no_cap",
                       resamples: int = 2000, delta: float = 0.02) -> dict[str, Any]:
-    """Every example's score divided by its task's CREATE mean (so 1.0 = CREATE quality on every metric),
-    pooled two ways: examples resampled within the fixed tasks (the population is these tasks' test
-    examples), and tasks resampled then examples within them (a task-level interval).  TOST against
-    +-``delta`` (2 % of CREATE) on both."""
+    """Every example's difference in units of its task's CREATE quality (:func:`task_scale`: 1.0 = CREATE;
+    for an interval-scale metric, a share of CREATE's gain over zero-shot), pooled with every task weighted
+    equally (a 150-example long task counts as much as a 300-example short one), two ways: examples
+    resampled within each fixed task (stratified: the population is these tasks' test examples), and
+    tasks resampled, then examples within them (a task-level interval).  TOST against +-``delta``
+    (2 % of CREATE) on both (review 3.5)."""
     per_task: dict[str, list[float]] = {}
     for task in eligible_tasks(run):
         payload = evaluation_payloads(run)[task]
         rows = payload["policy_outcomes"][cap]["policies"]
         mine, ref = rows.get(policy, {}).get("executed"), rows.get(reference, {}).get("executed")
-        if not mine or not ref:
+        if not mine or not ref or mine not in payload["options"] or ref not in payload["options"]:
             continue
-        create_mean = payload["options"]["CREATE"]["new_task_score"]
-        scale = abs(create_mean) if create_mean else 1.0
+        _, scale = task_scale(payload)
         a, b = payload["options"][mine]["per_example"], payload["options"][ref]["per_example"]
-        per_task[task] = [(x - y) / scale for x, y in zip(a, b)]
-    pooled = [d for values in per_task.values() for d in values]
-    if not pooled:
+        diffs = [(x - y) / scale for x, y in zip(a, b)]
+        if diffs:
+            per_task[task] = diffs
+    if not per_task:
         return {"error": "no paired examples"}
-    within = _bootstrap(pooled, resamples=resamples, seed=0, alpha=0.05)
-    rng = random.Random(1)
-    tasks = list(per_task)
-    means = []
-    for _ in range(resamples):
-        drawn = [tasks[rng.randrange(len(tasks))] for _ in tasks]
-        sample = [v for t in drawn for v in (lambda xs: [xs[rng.randrange(len(xs))] for _ in xs])(per_task[t])]
-        means.append(sum(sample) / len(sample))
-    means.sort()
-    task_level = (means[int(0.025 * resamples)], means[int(0.975 * resamples)])
+    mean = sum(sum(v) / len(v) for v in per_task.values()) / len(per_task)
+
+    def interval(resample_tasks: bool, seed: int) -> list[float]:
+        rng = random.Random(seed)
+        return sorted(_stratified(per_task, rng, resample_tasks=resample_tasks) for _ in range(resamples))
+
+    def ci(values: list[float], alpha: float) -> list[float]:
+        return [values[int(alpha / 2 * resamples)], values[min(resamples - 1, int((1 - alpha / 2) * resamples))]]
+
+    within, task_level = interval(False, 0), interval(True, 1)
+    within90, task90 = ci(within, 0.10), ci(task_level, 0.10)
     return {
-        "scale": "difference / task's CREATE mean (1.0 = CREATE quality)",
-        "n_tasks": len(per_task), "n_examples": len(pooled), "mean": sum(pooled) / len(pooled),
-        "ci95_examples_within_fixed_tasks": list(within),
-        "ci95_tasks_then_examples": list(task_level),
-        "tost": {"delta": delta, "examples": tost(pooled, delta=delta, resamples=resamples),
-                 "tasks_then_examples": {"ci90": [means[int(0.05 * resamples)], means[int(0.95 * resamples)]],
-                                         "equivalent": -delta < means[int(0.05 * resamples)]
-                                         and means[int(0.95 * resamples)] < delta}},
-        "population_note": ("the first interval resamples test examples of these tasks only; the second "
-                            "also resamples tasks, so it speaks (weakly, with this many tasks) to other tasks"),
+        "scale": "difference in units of the task's CREATE quality (interval-scale: share of CREATE's gain over "
+                 "zero-shot); tasks weighted equally",
+        "n_tasks": len(per_task), "n_examples": sum(len(v) for v in per_task.values()), "mean": mean,
+        "ci95_examples_within_fixed_tasks": ci(within, 0.05),
+        "ci95_tasks_then_examples": ci(task_level, 0.05),
+        "tost": {"delta": delta,
+                 "examples": {"ci90": within90, "equivalent": -delta < within90[0] and within90[1] < delta},
+                 "tasks_then_examples": {"ci90": task90, "equivalent": -delta < task90[0] and task90[1] < delta}},
+        "population_note": ("the first interval resamples test examples within each of these tasks (stratified); the "
+                            "second also resamples tasks, so it speaks (weakly, with this many tasks) to other tasks"),
     }
 
 
@@ -231,9 +273,11 @@ def _supervision(run: Path, group_of: Mapping[str, str] | None = None):
         f = m["features"]
         vector = FeatureVector(names=f["names"], values=f["values"], missing=f.get("missing", []),
                                family_slices={k: tuple(v) for k, v in f["family_slices"].items()})
+        # Every task the host serves (a fused host serves two), as Phase 4 records them (review 2.4).
         sup.examples.append(SupervisionExample(candidate_id=m["old_adapter"], task_id=m["new_task"], features=vector,
                                                targets=m["targets"], proxy=False, proxy_steps=None,
-                                               beneficial=m["beneficial"], host_task=m["old_task"]))
+                                               beneficial=m["beneficial"], host_task=m["old_task"],
+                                               host_tasks=tuple(m.get("old_tasks") or [m["old_task"]])))
     return sup
 
 
@@ -270,7 +314,7 @@ def learning_curve(run: Path, cfg: Any, *, sizes: Sequence[int] | None = None) -
     import torch
 
     from amaun.manager.targets import SupervisionSet
-    from amaun.manager.utility_cv import _decision_accuracy, _fit_revised, revised_specs, select_hyper
+    from amaun.manager.utility_cv import Holdout, _decision_accuracy, _fit_revised, revised_specs, select_hyper
     from amaun.manager.utility_network import OUTCOME_HEADS
 
     sup = _supervision(run)
@@ -279,17 +323,21 @@ def learning_curve(run: Path, cfg: Any, *, sizes: Sequence[int] | None = None) -
     all_groups = sorted({group(e.task_id) for e in sup.examples})
     spec = next(s for s in revised_specs(cfg.section("full_study")["utility_models"]) if s.kind == "ridge")
     sizes = sizes or list(range(2, len(all_groups)))
+    inner = Holdout("both_roles", groups)          # the inner CV holds out both roles too (review 2.4)
     out = {}
     for k in sizes:
         rows, skipped = [], 0
         for train_groups in itertools.combinations(all_groups, k):
-            train = [e for e in sup.examples if group(e.task_id) in train_groups and group(e.host_task) in train_groups]
-            test = [e for e in sup.examples if group(e.task_id) not in train_groups and group(e.host_task) in train_groups]
+            # Every host task counts (a fused host serves two): a pair whose host serves a test group's
+            # task is in neither set.
+            hosts_in = lambda e: all(group(t) in train_groups for t in e.all_host_tasks())   # noqa: E731
+            train = [e for e in sup.examples if group(e.task_id) in train_groups and hosts_in(e)]
+            test = [e for e in sup.examples if group(e.task_id) not in train_groups and hosts_in(e)]
             if len({group(e.task_id) for e in train}) < 2 or not test:
                 skipped += 1
                 continue
             try:
-                hyper, _ = select_hyper(cfg, train, spec, fit_split=sup.fit_split)
+                hyper, _ = select_hyper(cfg, train, spec, fit_split=sup.fit_split, holdout=inner)
                 model, normalizer = _fit_revised(cfg, train, spec, hyper, fit_split=sup.fit_split)
             except Exception:          # e.g. every feature constant on so few pairs: nothing to fit
                 skipped += 1
@@ -309,7 +357,8 @@ def learning_curve(run: Path, cfg: Any, *, sizes: Sequence[int] | None = None) -
                            "decision_accuracy_mean": statistics.mean(acc) if acc else None,
                            "decision_accuracy_sd": statistics.pstdev(acc) if len(acc) > 1 else 0.0,
                            "mse_primary_mean": statistics.mean(mse), "mse_primary_sd": statistics.pstdev(mse)}
-    return {"model": "ridge (lambda by inner CV)", "holdout": "both roles", "by_training_groups": out}
+    return {"model": "ridge (lambda by inner both-roles CV)", "holdout": "both roles (outer and inner)",
+            "by_training_groups": out}
 
 
 # --------------------------------------------------------------------------------------
@@ -317,14 +366,30 @@ def learning_curve(run: Path, cfg: Any, *, sizes: Sequence[int] | None = None) -
 # --------------------------------------------------------------------------------------
 
 
-def _correct(option: str, payload: Mapping[str, Any], cap: str = "no_cap") -> bool | None:
-    table = payload["policy_outcomes"][cap]
+def _correct(option: str, payload: Mapping[str, Any], cap: str = "no_cap", *, temp_trained: bool = False,
+             settings: Mapping[str, Any] | None = None) -> bool | None:
+    """Whether ``option`` would have been a correct decision, judged as Phase 5 judges one
+    (:func:`criteria.decision_quality` on the measured options, the run's cost basis and margins, and
+    amaun_v2's charge for a temporary adapter trained and not kept; review 3.5).  None: not measured."""
     if option not in payload["options"]:
         return None                                  # not measured: undecidable
-    oracle = table["oracle"]["option"]
-    accept = table["acceptability"][option]["acceptable"]
-    cost = lambda k: (payload["options"][k]["adapters_after"], payload["options"][k]["training_seconds"])  # noqa: E731
-    return option == oracle or (accept and cost(option) <= cost(oracle))
+    settings = settings or {"equivalence": criteria.EQUIVALENCE, "forgetting": criteria.FORGETTING,
+                            "cost_basis": "adapters"}
+    oracle = payload["policy_outcomes"][cap]["oracle"]["option"]
+    measures = {k: criteria.OptionMeasure(key=k, new_score=o["new_task_score"], old_drops=o["old_drops"],
+                                          adapters_after=o["adapters_after"], training_seconds=o["training_seconds"],
+                                          stored_bytes=o["stored_bytes"], per_example=o["per_example"])
+                for k, o in payload["options"].items()}
+    if oracle not in measures or criteria.CREATE not in measures:
+        return None
+    interval = payload["options"][criteria.CREATE].get("new_task_metric") in criteria.INTERVAL_SCALE_METRICS
+    zero_shot = measures[criteria.BACKBONE].new_score if interval and criteria.BACKBONE in measures else None
+    extra = (measures[criteria.CREATE].training_seconds
+             if temp_trained and option.partition(":")[0] in (criteria.BACKBONE, "REUSE") else 0.0)
+    return criteria.decision_quality(option, measures, oracle, equivalence=settings["equivalence"],
+                                     forgetting=settings["forgetting"], zero_shot=zero_shot,
+                                     cost_basis=settings["cost_basis"],
+                                     extra_training_seconds=extra)["decision_correct"]
 
 
 def tau_sensitivity(run: Path, *, policy: str = POLICY, points: int = 41) -> dict[str, Any]:
@@ -338,10 +403,12 @@ def tau_sensitivity(run: Path, *, policy: str = POLICY, points: int = 41) -> dic
         return {"error": "no logged utilities"}
     low, high = min(values) - 0.05, max(values) + 0.05
     grid = [low + (high - low) * i / (points - 1) for i in range(points)]
+    settings = run_criteria(run)
     rows = []
     for tau in grid:
         decisions, correct, unmeasured = {}, 0, 0
         for task, per in utilities.items():
+            trained = bool(payloads[task]["decisions"][policy].get("temp_trained"))
             if gate[task]:
                 option = gate[task]
             elif per:
@@ -350,7 +417,7 @@ def tau_sensitivity(run: Path, *, policy: str = POLICY, points: int = 41) -> dic
             else:
                 option = criteria.CREATE
             decisions[task] = option
-            verdict = _correct(option, payloads[task])
+            verdict = _correct(option, payloads[task], temp_trained=trained, settings=settings)
             unmeasured += verdict is None
             correct += bool(verdict)
         rows.append({"tau": tau, "decisions": decisions, "correct": correct, "unmeasured": unmeasured})
@@ -370,7 +437,7 @@ def weight_sensitivity(run: Path, cfg: Any, *, samples: int = 200, seed: int = 0
     from amaun.manager.threshold import select_thresholds
     from amaun.manager.utility_network import load_utility_model
 
-    directory = run / "utility_network"
+    directory = run / "utility_network" / ("v0" if _utility_family(policy) == "amaun_v0" else "")
     model, _ = load_utility_model(directory / "utility_network.pt", expected_run_mode=cfg.run_mode.value)
     normalizer = FeatureNormalizer.load(directory / "normalizer.json", expected_run_mode=cfg.run_mode.value)
     sup = _supervision(run)
@@ -395,15 +462,17 @@ def weight_sensitivity(run: Path, cfg: Any, *, samples: int = 200, seed: int = 0
         task_psi[task] = (ids, oriented(vectors))
     rng = random.Random(seed)
     heads = len(model.heads)
+    settings = run_criteria(run)
     outcomes = []
     for _ in range(samples):
         draw = [rng.gammavariate(1.0, 1.0) for _ in range(heads)]
         w = torch.tensor([d / sum(draw) for d in draw], dtype=torch.float32)
         tau = select_thresholds(cfg.section("manager")["threshold"], observed_utilities=(sup_psi @ w).tolist(),
                                 beneficial_flags=flags).tau_u
-        correct, fuses = 0, 0
+        correct, fuses, unmeasured = 0, 0, 0
         for task, payload in payloads.items():
             decision = payload["decisions"][policy]
+            trained = bool(decision.get("temp_trained"))
             if decision.get("step") in _fixed_steps(policy):
                 option = decision["option"]
             elif task in task_psi:
@@ -414,15 +483,19 @@ def weight_sensitivity(run: Path, cfg: Any, *, samples: int = 200, seed: int = 0
             else:
                 option = criteria.CREATE
             fuses += option.startswith("FUSE")
-            correct += bool(_correct(option, payload))
-        outcomes.append({"weights": w.tolist(), "tau": tau, "correct": correct, "fuse_decisions": fuses})
+            verdict = _correct(option, payload, temp_trained=trained, settings=settings)
+            unmeasured += verdict is None            # an unmeasured FUSE is undecidable, not wrong
+            correct += bool(verdict)
+        outcomes.append({"weights": w.tolist(), "tau": tau, "correct": correct, "fuse_decisions": fuses,
+                         "unmeasured": unmeasured})
     hist: dict[int, int] = {}
     for o in outcomes:
         hist[o["correct"]] = hist.get(o["correct"], 0) + 1
     return {"policy": policy, "samples": samples, "heads": list(model.heads), "correct_histogram": hist,
             "share_with_any_fuse": sum(o["fuse_decisions"] > 0 for o in outcomes) / samples,
             "outcomes": outcomes,
-            "note": "tau re-selected in-sample per weight vector (optimistic); gate decisions are unaffected by w"}
+            "note": ("tau re-selected in-sample per weight vector (optimistic); gate decisions are unaffected by w; "
+                     "a FUSE option outside the run's measured set is counted as unmeasured, not as wrong")}
 
 
 # --------------------------------------------------------------------------------------
@@ -451,6 +524,22 @@ def cost_table(run: Path) -> dict[str, Any]:
             fusion = option.get("fusion") or {}
             if fusion:
                 add("fusion + KD (100 steps)", fusion.get("wall_seconds"), fusion.get("peak_allocated_bytes"))
+        timing = payload.get("decision_timing") or {}
+        add("decision: SUPPORT probes + gate (all policies)", timing.get("probes_seconds"))
+        add("decision: feature extraction (all candidates)", timing.get("features_seconds"))
+    # Phase 6 (review 5, R3-7): every stream's decisions and merges, and the baselines' branches.
+    for path in sorted(root.glob("stream_*.json")):
+        stream = _load(path)
+        method = stream.get("method")
+        if method:
+            for record in (stream.get("records") or {}).values():
+                add(f"baseline branch training ({method})", record.get("wall_seconds"))
+            continue
+        for step in stream.get("trajectory") or []:
+            if step.get("decision_seconds") is not None:
+                add(f"stream decision ({stream.get('policy')})", step["decision_seconds"])
+            if step.get("merge_seconds"):
+                add("stream merge: fusion + KD", step["merge_seconds"])
     metrics = run / "metrics.jsonl"
     if metrics.exists():
         for line in metrics.read_text().splitlines():
@@ -462,6 +551,8 @@ def cost_table(run: Path) -> dict[str, Any]:
                 add("SUPPORT probe (generation)", seconds)
             elif label.startswith("option:") and record.get("split") == "test":
                 add("TEST evaluation of one option", seconds)
+            elif label.startswith("stream:") and record.get("split") == "test":
+                add("stream TEST evaluation of one task", seconds)
     events = root / "resources.jsonl"
     timeline = [json.loads(l) for l in events.read_text().splitlines() if l.strip()] if events.exists() else []
     phase_peak: dict[str, float] = {}
@@ -500,18 +591,46 @@ def storage_table(run: Path) -> dict[str, Any]:
 # --------------------------------------------------------------------------------------
 
 
+def _same_engine_create_scores(root: Path, stream: Mapping[str, Any]) -> dict[str, float] | None:
+    """Each task's own adapter scored on TEST by the stream's own engine: the final scores of the
+    uncapped ``always_separate`` stream of the same order (every task served by its own adapter)."""
+    for path in sorted(root.glob("stream_*.json")):
+        other = _load(path)
+        if (other.get("policy") == "always_separate" and other.get("cap") is None
+                and list(other.get("order") or []) == list(stream["order"])):
+            return {t: float(v) for t, v in other["final_scores"].items()}
+    return None
+
+
 def counterfactual_stream(run: Path, *, name: str = "amaun_no_cap", equivalence: float = 0.98) -> dict[str, Any]:
     """Replace each BACKBONE the stream executed by CREATE unless the backbone's VALIDATION score
-    reaches ``equivalence`` x the task's dedicated adapter's.  Every other decision is kept as logged
-    (the repository it was taken against changes, so this is an approximation, stated)."""
+    reaches the CREATE bar of the task's dedicated adapter (``equivalence`` of its score; of its gain
+    over zero-shot for an interval-scale metric, D-027).  Every other decision is kept as logged (the
+    repository it was taken against changes, so this is an approximation, stated).
+
+    The replacement TEST score is the dedicated adapter's on the stream's own engine (D-032: one
+    engine per comparison, review 3.5): the uncapped ``always_separate`` stream of the same order.
+    Phase 1/5 TEST scores (vLLM in Study 2) are used only when no such stream exists and the stream
+    records no other engine."""
     root = run / "decision_study"
     stream = _load(root / f"stream_{name}.json")
     zero = _load(root / "zero_shot.json")
     standalone = _load(root / "standalone_scores.json")
     by_task_val = {v["task_id"]: v["validation"]["primary_score"] for v in standalone.values()}
-    by_task_test = {v["task_id"]: v["test"]["primary_score"] for v in standalone.values()}
+    metric = {v["task_id"]: v["validation"].get("primary_score_name") for v in standalone.values()}
+    by_task_test = _same_engine_create_scores(root, stream)
+    source = "uncapped always_separate stream of the same order (the stream's engine)"
+    if by_task_test is None:
+        engines = {str(v["test"].get("engine", "hf")) for v in standalone.values()}
+        if stream.get("test_scoring") and engines != {"hf"}:
+            return {"error": "no uncapped always_separate stream of this order to give the dedicated adapters' "
+                             f"TEST scores on the stream's engine ({stream.get('test_scoring')}); Phase 1/5 scores "
+                             f"come from {sorted(engines)} and are not mixed in (D-032)"}
+        by_task_test = {v["task_id"]: v["test"]["primary_score"] for v in standalone.values()}
+        source = "Phase 1/5 TEST scores (same engine as the stream)"
     for task, payload in evaluation_payloads(run).items():
         by_task_val.setdefault(task, payload["eligibility"]["adapter_score"])
+        metric.setdefault(task, payload["eligibility"].get("metric") or payload["options"]["CREATE"].get("new_task_metric"))
         zero.setdefault(task, {"validation": payload["eligibility"]["zero_shot_score"]})
         by_task_test.setdefault(task, payload["options"]["CREATE"]["new_task_score"])
     final = dict(stream["final_scores"])
@@ -521,7 +640,9 @@ def counterfactual_stream(run: Path, *, name: str = "amaun_no_cap", equivalence:
         d = stream["decisions"][task]
         if d["executed"] != criteria.BACKBONE:
             continue
-        bar = criteria.equivalence_bar(by_task_val[task], equivalence=equivalence)
+        interval = metric.get(task) in criteria.INTERVAL_SCALE_METRICS
+        bar = criteria.equivalence_bar(by_task_val[task], equivalence=equivalence,
+                                       zero_shot=zero[task]["validation"] if interval else None)
         if not criteria.at_least(zero[task]["validation"], bar):
             changed[task] = {"was": "BACKBONE", "now": "CREATE", "backbone_val": zero[task]["validation"],
                              "dedicated_val": by_task_val[task], "test_before": final[task], "test_after": by_task_test[task]}
@@ -530,7 +651,8 @@ def counterfactual_stream(run: Path, *, name: str = "amaun_no_cap", equivalence:
     return {"stream": name, "changed": changed, "adapters_logged": stream["final_repository_size"],
             "adapters_counterfactual": adapters, "mean_final_logged": stream["mean_final_score"],
             "mean_final_counterfactual": sum(final.values()) / len(final),
-            "n_tasks": len(final), "note": "later decisions kept as logged; repository effects not replayed"}
+            "n_tasks": len(final), "create_test_scores_from": source,
+            "note": "later decisions kept as logged; repository effects not replayed"}
 
 
 def run_all(run: Path, cfg: Any, *, policy: str | None = None, stream: str | None = None) -> dict[str, Any]:

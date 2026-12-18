@@ -90,7 +90,10 @@ def grouping_value(
     cluster_fn: Callable[[ClientUpdate], str] | None = None,
 ) -> str:
     if key is CompatibilityKey.TASK_ID:
-        return "|".join(sorted(update.entry.metadata.tasks_served)) or update.entry.metadata.task_name
+        # The update's own task list when the caller gives one (Study 2: the tasks the adapter was
+        # trained or fused on, not tasks a REUSE merely routed to it; review 2.2).
+        tasks = update.task_ids or update.entry.metadata.tasks_served
+        return "|".join(sorted(tasks)) or update.entry.metadata.task_name
     if key is CompatibilityKey.ADAPTER_LINEAGE:
         lineage = sorted(update.entry.metadata.parent_adapter_ids) or [update.adapter_id]
         return "|".join(lineage)

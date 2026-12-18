@@ -132,6 +132,11 @@ class Study2(FullStudy):
         # D-034's memory rule also covers the gradient probe of feature extraction (code review #3).
         self.runner.probe_checkpointing = bool(self.runner.train_cfg.gradient_checkpointing)
         self.runner.probe_loss_chunk = self.runner.train_cfg.output_loss_chunk
+        # ... and every evaluator's teacher-forced loss (review 1.5): same mean, no full-vocabulary
+        # logits at batch 16 (Gemma 4's 262k vocabulary, beside the vLLM server).
+        for evaluator in {id(e): e for e in (self.final_evaluator, self.check_evaluator,
+                                             self.stream_evaluator)}.values():
+            evaluator.loss_chunk = self.runner.train_cfg.output_loss_chunk
 
     def _fusion_checkpointing(self) -> bool:
         """D-034: fusion + KD follows ``training.gradient_checkpointing`` like every other training loop."""
@@ -142,8 +147,9 @@ class Study2(FullStudy):
         return self.runner.train_cfg.output_loss_chunk
 
     def _extra_preflight_checks(self) -> tuple[str, ...]:
-        """Code review #3: the gradient and divergence probes of feature extraction, at their batch sizes."""
-        return ("probe_step",)
+        """Code review #3: the gradient and divergence probes of feature extraction, at their batch sizes;
+        review 1.5: the chunked validation and teacher-forced losses at the training batch."""
+        return ("probe_step", "eval_loss_step")
 
     def active_orders(self) -> list[StreamOrder]:
         """The stream orders this run executes (its seed and backbone; D-034)."""
@@ -447,7 +453,8 @@ class Study2(FullStudy):
             score = {name: sum(values[i] for i in indices) / n for name, values in per_example.items()}
             decision = criteria.amaun_v2_order(
                 reuse_choice=gate.adapter_id if gate.fired else None, backbone={"score": score["backbone"]},
-                temp={"score": score["temp"]}, utilities=None, tau_u=None, equivalence=self.full.equivalence)
+                temp={"score": score["temp"]}, utilities=None, tau_u=None, equivalence=self.full.equivalence,
+                interval_scale=self.interval_scale(task_id))
             option = decision["option"] if decision["step"] <= 2 else after_training
             rows.append({"draw": draw, "gate_fired": gate.fired, "gate_choice": gate.adapter_id,
                          "backbone_score": score["backbone"], "temp_score": score["temp"], "option": option,
@@ -591,7 +598,7 @@ class Study2(FullStudy):
         return criteria.cap_aware_choice(
             backbone_score=probes["backbone"]["score"], temp_score=probes["temp"]["score"],
             best_host=(host, heads[host]["primary_score"], heads[host]["forgetting"]) if host else None,
-            best_pair=best_pair)
+            best_pair=best_pair, interval_scale=self.interval_scale(task_id))
 
     def stored_pair_prediction(self, entries: Sequence[AdapterEntry], index: int) -> tuple[str, str, float, float] | None:
         """Eq. 17: the ordered stored pair (keep, merged) with the smallest predicted degradation."""
@@ -655,8 +662,11 @@ class Study2(FullStudy):
         pairs = sorted(itertools.combinations(entries, 2),
                        key=lambda p: (pair_distance(p[0], p[1]), p[0].adapter_id, p[1].adapter_id))[:k]
         for keep, merged in pairs:
+            # As the stream executes a COMPRESS: merged's first task gives the CE term (D-032), KD protects
+            # keep's tasks and merged's other tasks (review 2.5).
             fused, record = self._fuse_with(self.selected, keep, merged.delta, merged.metadata.tasks_served[0],
-                                            f"cval-{name}-{index:02d}-{keep.adapter_id}+{merged.adapter_id}")
+                                            f"cval-{name}-{index:02d}-{keep.adapter_id}+{merged.adapter_id}",
+                                            new_protected=merged.metadata.tasks_served[1:])
             scores = {task_id: 1.0}
             for source in (keep, merged):
                 for t in source.metadata.tasks_served:
@@ -673,6 +683,52 @@ class Study2(FullStudy):
         return {"option": choice["option"], "reason": choice["reason"], "measured": measured,
                 "min_relative_score": choice.get("min_relative_score"),
                 **({"prebuilt": {"option": choice["option"], "delta": chosen[0], "fusion": chosen[1]}} if chosen else {})}
+
+
+def check_run_preconditions(cfg: Any, *, results_root: Any, resume: bool, federated: bool = False,
+                            strict: bool = True) -> list[str]:
+    """Every guard of a Study 2 session, before it writes anything into the run directory (review 3.7):
+    the (backbone, seed) registration (D-034), the reportable-run gate for ``actual`` runs (seeds,
+    a clean git tree unless ``experiment.allow_dirty_git``, ``curriculum.repository_init``), and the
+    checkpoint: an existing run is continued only with ``--resume`` and under its own config hash.
+    Returns the reportable-run problems (raised when ``strict``)."""
+    import json
+    from pathlib import Path
+
+    from amaun.experiment import check_reportable_preconditions
+    from amaun.utils.paths import run_paths
+
+    registered = Study2Config.from_config(cfg.section("study2"))
+    registered.check_seed(cfg.backbone.name, cfg.seed)
+    if federated:
+        registered.check_federated_seed(cfg.seed)
+    problems = check_reportable_preconditions(cfg, strict=strict)
+    state = Path(run_paths(cfg, base=results_root).root) / "decision_study" / "checkpoint" / "state.json"
+    if state.exists():
+        if not resume:
+            raise PreconditionError(f"a checkpoint already exists at {state}; pass --resume to continue that run "
+                                    "(nothing was written)")
+        recorded = json.loads(state.read_text()).get("config_hash")
+        if recorded != cfg.config_hash:
+            raise PreconditionError(f"refusing to resume: {state} was written under config hash "
+                                    f"{str(recorded)[:12]}, this session resolves to {cfg.config_hash[:12]} "
+                                    "(nothing was written)")
+    return problems
+
+
+def check_data_unchanged(path: Any, payload: Mapping[str, Any]) -> bool:
+    """On a resume: the splits must be the ones the run started with.  True when ``path`` already holds
+    the same split sizes (the file is then kept as the first session wrote it)."""
+    import json
+    from pathlib import Path
+
+    path = Path(path)
+    if not path.exists():
+        return False
+    before = json.loads(path.read_text()).get("split_sizes")
+    if before != json.loads(json.dumps(payload.get("split_sizes"))):
+        raise PreconditionError(f"the splits differ from the ones this run started with ({path}); refusing to resume")
+    return True
 
 
 def pair_distance(a: AdapterEntry, b: AdapterEntry) -> float:
