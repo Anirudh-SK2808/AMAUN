@@ -72,6 +72,10 @@ class Evaluator:
         #: registered full-logit path): the output layer runs on chunks of answer positions, so a
         #: batch never holds ``[batch, positions, vocabulary]`` logits (review 1.5, Gemma 4's 262k).
         self.loss_chunk: int | None = None
+        # Study 2's stream evaluator: the teacher-forced loss pass runs only for a task that reports
+        # ``perplexity`` (the one metric that reads it); every other metric and prediction is unchanged
+        # and ``mean_token_loss`` is None, as on the vLLM path (speed review, 2026-12-18).
+        self.loss_only_for_perplexity: bool = False
 
     @torch.no_grad()
     def evaluate(
@@ -109,9 +113,15 @@ class Evaluator:
         references: list[str] = [example.target for example in examples]
         losses: list[float] = []
 
+        need_loss = not self.loss_only_for_perplexity or "perplexity" in task.metrics
         for begin in range(0, len(examples), self.batch_size):
             chunk = examples[begin : begin + self.batch_size]
 
+            if not need_loss:
+                if self.generation.batch_size <= 1:
+                    for example in chunk:
+                        predictions.append(self._generate_one(model, task, example))
+                continue
             # Teacher-forced loss (for perplexity and as a decoding-free signal).
             batch = collate(
                 tokenizer, chunk,

@@ -292,6 +292,10 @@ class FullStudy(DecisionStudy):
         if stream_batch != registered.batch_size:
             self.stream_evaluator = copy.copy(self.final_evaluator)        # shares the scorers
             self.stream_evaluator.generation = replace(registered, batch_size=stream_batch)
+        if self._stream_loss_only_for_perplexity():
+            if self.stream_evaluator is self.final_evaluator:
+                self.stream_evaluator = copy.copy(self.final_evaluator)
+            self.stream_evaluator.loss_only_for_perplexity = True
         if str(cfg.get("evaluation.backend", "hf")) == "vllm":
             from amaun.evaluation.vllm_backend import VLLMClient, VLLMEvaluator, scoring_server_config, serves_backbone
 
@@ -448,6 +452,10 @@ class FullStudy(DecisionStudy):
         else:
             load_delta_into(self.peft_model, delta)
         return contextlib.nullcontext(self.peft_model)
+
+    def _stream_loss_only_for_perplexity(self) -> bool:
+        """Study 1: the stream evaluator keeps its teacher-forced loss pass on every task."""
+        return False
 
     def _loss(self, delta: AdapterDelta, task_id: str) -> float:
         key = f"{self._delta_key(delta)}|{task_id}"

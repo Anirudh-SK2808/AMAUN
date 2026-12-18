@@ -94,9 +94,13 @@ def chunked_cross_entropy(hidden: torch.Tensor, labels: torch.Tensor, head: Any,
         # divided by zero), so backward() runs and sends zero gradients instead of raising (review 4).
         return selected.float().sum() / 0.0
     total = torch.zeros((), device=hidden.device, dtype=torch.float32)
+    # Without a backward pass (validation and evaluation losses) there is nothing to recompute: the
+    # same function on the same chunks, without checkpoint's bookkeeping (speed review, 2026-12-18).
+    grad = torch.is_grad_enabled()
     for start in range(0, count, chunk):
-        total = total + checkpoint(_chunk_loss_sum, head, softcap, selected[start:start + chunk],
-                                   targets[start:start + chunk], use_reentrant=False)
+        part = (selected[start:start + chunk], targets[start:start + chunk])
+        total = total + (checkpoint(_chunk_loss_sum, head, softcap, *part, use_reentrant=False) if grad
+                         else _chunk_loss_sum(head, softcap, *part))
     return total / count
 
 

@@ -257,4 +257,19 @@
   `tests/test_review_units_2026_12_18.py` (chunked loss = full logits on the three dummy
   architectures; Study 1 / Study 2 chunk; the real `Study2._timing_probe` probes pairs; frozen
   counts), `tests/test_code_review_fixes.py` (towers, SAPT final TEST, Phase 2 set-ups).
+  Speed review of the projection (pasted, 2026-12-18), each item checked in the code. Attempt 3's
+  hours by kind of work: fusion steps 37-48 % of a run, training steps 11-26 %, the quality probe
+  8-15 % (underpriced), Phase 6 TEST generation 7-10 %. Applied, each tested for equal results:
+  the quality probe's statistics on the answer rows only, on the model's device (bit-identical on
+  the CPU; on the H100 fp32 rounding only: confidence / ECE ~3e-6, entropy ~1e-4 on ~12, token
+  accuracy identical; the statistics step 40-166x faster); Phase 6's HF evaluator skips the
+  teacher-forced loss pass unless the task reports `perplexity` (longform keeps it; scores and
+  predictions identical, Phase 6 reads only primary scores); the chunked loss skips
+  `checkpoint()` when no gradient is taken (bit-identical); the fusion loop reads every module's
+  coefficients in one transfer per step (identical values). Not applied: `_validation_loss` at
+  batch 32 (a batch-size change moves Gemma's logits, not exact); probe caching (the gradient
+  probe runs with dropout in train mode, so a cached value is not the recomputed one); vectorised
+  frozen branches (changes the summation order of the fused module AMAUN's fusion shares);
+  teacher and tokenisation caches (exact but under 0.5 h and ~4 min a run; the teacher cache would
+  hold full-vocabulary logits of 12 seeds). *Test:* `tests/test_speedups_2026_12_18.py`.
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).

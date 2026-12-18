@@ -31,23 +31,27 @@ def confidence_entropy_ece(
 
     ECE bins predictions by max-probability and compares bin accuracy (is the argmax token
     correct?) with bin confidence -- the standard definition, applied at token level.
+
+    The response positions are selected *before* the softmax, on the logits' own device: every
+    statistic is per row, so this is the same computation on the rows that were always kept (on
+    the CPU, bit for bit), without copying ``[batch, positions, vocabulary]`` logits to the CPU and
+    running two full-vocabulary softmaxes over the prompt positions first (speed review, 2026-12-18).
     """
-    shift_logits = logits[:, :-1, :].float()
-    shift_labels = labels[:, 1:]
     mask = response_mask(labels)
     if mask.sum() == 0:
         return {"confidence": float("nan"), "entropy": float("nan"), "ece": float("nan"),
                 "token_accuracy": float("nan")}
 
-    probabilities = torch.softmax(shift_logits, dim=-1)
+    selected = logits[:, :-1, :][mask].float()            # [response positions, vocabulary]
+    targets = labels[:, 1:][mask]
+    probabilities = torch.softmax(selected, dim=-1)
     max_prob, predicted = probabilities.max(dim=-1)
-    log_probabilities = torch.log_softmax(shift_logits, dim=-1)
+    log_probabilities = torch.log_softmax(selected, dim=-1)
     entropy = -(probabilities * log_probabilities).sum(dim=-1)
 
-    flat_mask = mask.reshape(-1)
-    confidence = max_prob.reshape(-1)[flat_mask]
-    correct = (predicted.reshape(-1)[flat_mask] == shift_labels.reshape(-1)[flat_mask]).float()
-    entropy_masked = entropy.reshape(-1)[flat_mask]
+    confidence = max_prob
+    correct = (predicted == targets).float()
+    entropy_masked = entropy
 
     total = confidence.numel()
     ece = 0.0

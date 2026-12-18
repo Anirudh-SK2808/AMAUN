@@ -142,6 +142,11 @@ class Study2(FullStudy):
         """D-034: fusion + KD follows ``training.gradient_checkpointing`` like every other training loop."""
         return bool(self.runner.train_cfg.gradient_checkpointing)
 
+    def _stream_loss_only_for_perplexity(self) -> bool:
+        """Phase 6 reads only each TEST score's primary metric; the teacher-forced loss feeds only
+        ``perplexity`` (longform's secondary metric), so other tasks skip that pass (speed review)."""
+        return True
+
     def _output_loss_chunk(self) -> int | None:
         """D-034: fusion's task loss follows ``training.output_loss_chunk`` like every other training loop."""
         return self.runner.train_cfg.output_loss_chunk
@@ -371,7 +376,9 @@ class Study2(FullStudy):
             order = sorted(range(len(prompts)), key=lambda i: (len(prompts[i]), i))
             groups = [order[i : i + width] for i in range(0, len(order), width)] or [[]]
             expected = sum(min(float(cap), factor * max((targets[i] for i in g), default=0)) for g in groups) / len(groups)
-            c["stream_gen_example"] = loss + (prefill + expected * per_token) / width
+            # The stream evaluator runs the teacher-forced loss pass only for a perplexity task.
+            c["stream_gen_example"] = ((loss if "perplexity" in task.metrics else 0.0)
+                                       + (prefill + expected * per_token) / width)
             if self.vllm is not None:
                 for _ in range(2):          # the first call exports and loads the adapter
                     result = self.vllm.evaluate(task, utility_guard(self.splits[task_id]), delta=fresh,

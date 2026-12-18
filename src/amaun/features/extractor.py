@@ -164,7 +164,7 @@ def probe_quality(
         moved = batch.to(device)
         logits = model(input_ids=moved.input_ids, attention_mask=moved.attention_mask).logits
         losses.append(float(masked_cross_entropy(logits, moved.labels)))
-        stats = confidence_entropy_ece(logits.cpu(), moved.labels.cpu(), bins=ece_bins)
+        stats = confidence_entropy_ece(logits, moved.labels, bins=ece_bins)       # on the model's device
         confidences.append(stats["confidence"])
         entropies.append(stats["entropy"])
         eces.append(stats["ece"])

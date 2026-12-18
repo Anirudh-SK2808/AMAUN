@@ -87,7 +87,19 @@ class FusionState:
 
     # -- coefficients ------------------------------------------------------------
     def alpha_by_layer(self) -> dict[str, list[float]]:
-        return {key: module.alpha_values() for key, module in self.modules.items()}
+        """Every module's coefficients, read in one device-to-host transfer (the fusion loop records
+        them each step; one ``float()`` per value stalled the GPU a few hundred times per step).  The
+        values are exactly those of ``module.alpha_values()``: fp64 holds every fp32/bf16 value."""
+        if not self.modules:
+            return {}
+        with torch.no_grad():
+            alphas = [module.alpha().reshape(-1) for module in self.modules.values()]
+            flat = torch.cat([a.to(torch.float64) for a in alphas]).tolist()
+        out, start = {}, 0
+        for key, a in zip(self.modules, alphas):
+            out[key] = flat[start:start + a.numel()]
+            start += a.numel()
+        return out
 
     def alpha_parameters(self) -> list[nn.Parameter]:
         if self.global_logit is not None:
