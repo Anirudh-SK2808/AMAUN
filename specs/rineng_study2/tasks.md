@@ -279,7 +279,7 @@
   `/etc/default/ssh` -> `/root/early_stop/auto_recover.sh`, once per boot) no longer relaunches the
   owner's finished projects (kept as `auto_recover_legacy_2026-12-18.sh`); it starts the CUDA MPS
   daemon, then `/root/amaun-study2/relaunch.sh`: one launcher over both GPUs, longest first, vLLM
-  share 0.5, which resumes every unfinished run and does nothing while a Study 2 launcher is alive;
+  share 0.40, which resumes every unfinished run and does nothing while a Study 2 launcher is alive;
   each session's commit goes to the run folders' `COMMITS.log` (no git on the host). The launcher
   retries a scoring server that cannot start (its share still held) every 5 min for 2 h instead of
   failing the job; a missing snapshot fails at once. Every file a resumed run reads back (adapters,
@@ -295,7 +295,7 @@
   linked as `<deploy>/relaunch.sh`) moves stale locks aside when nothing of Study 2 is alive;
   (2) Gemma's Phase 0 peak is 33.9 GiB (Ministral 28.6, Qwen 13.0): with a 0.5 share (39.8 GiB)
   about 4-5 GiB of a free card remain, untested by Phase 0 (it ran at 0.36); the share is
-  `VLLM_SHARE` (default 0.5, the owner's choice); (3) no zombies (`poll()` and `stop_server` reap);
+  `VLLM_SHARE`, lowered to 0.40 by the owner (about 14 GiB clear of Gemma's peak); (3) no zombies (`poll()` and `stop_server` reap);
   lock writes now atomic; (4) `fsync` before every atomic rename and of the directory after it
   (a host crash, not only a restart); orphaned vLLM export folders (`client-*`, up to ~2 GB per
   killed job; 241 MB from attempt 2 found) are removed by the relaunch script when nothing is alive.

@@ -2,7 +2,7 @@
 # Study 2: start or resume the full registered queue on both GPUs (the run host's restart hook,
 # /root/early_stop/auto_recover.sh, runs it after every container restart: odd dates, ~06:20 IST;
 # deployed as <deploy>/relaunch.sh -> scripts/relaunch_study2.sh). One launcher over both GPUs,
-# longest first; each job's vLLM server holds VLLM_SHARE of its card (default 0.5); a server that
+# longest first; each job's vLLM server holds VLLM_SHARE of its card (default 0.40); a server that
 # cannot start is retried every 5 min for 2 h. The launcher resumes every unfinished run from its
 # checkpoint and skips finished ones. Does nothing while a Study 2 launcher is alive.
 # When nothing of Study 2 is alive (after a restart, always), its run locks are stale -- their PIDs
@@ -16,7 +16,9 @@ cd "$ROOT" || exit 1
 mkdir -p results/actual
 LOG=results/actual/relaunch.log
 DRY=${DRY_RUN:-0}
-SHARE=${VLLM_SHARE:-0.5}
+# 0.40 (owner, 2026-12-18): 31.9 GiB, about 14 GiB clear of Gemma 4's measured 33.9 GiB peak on an
+# 80 GB card; 0.5 left 4-5 GiB, untested by Phase 0 (which ran at 0.36).
+SHARE=${VLLM_SHARE:-0.40}
 say() { echo "$(date -Is) $*" | tee -a "$LOG"; }
 exec 8>results/actual/relaunch.lock; flock -n 8 || { say "another relaunch is running -- nothing to do"; exit 0; }
 CMD=(.venv/bin/python scripts/launch_study2.py --gpus 0 1 --vllm-share "$SHARE"
