@@ -640,14 +640,19 @@ def _scaled(values: Mapping[tuple[str, int], float], reference: Mapping[tuple[st
             zero_shot: Mapping[tuple[str, int], float] | None = None) -> dict[tuple[str, int], float]:
     """Scores in units of the reference arm's: ``v / |reference|``, or for an interval-scale task
     (``zero_shot`` given for it) ``(v - zero-shot) / (reference - zero-shot)`` -- dividing rescaled
-    BERTScore by a reference near 0 magnified ELI5 10-100x in the pooled mean (review 2.3)."""
+    BERTScore by a reference near 0 magnified ELI5 10-100x in the pooled mean (review 2.3).
+
+    An interval-scale task whose reference arm did not beat zero-shot (``reference - zero-shot
+    <= 0``: Qwen's ELI5) has no gain to scale by, so it is left out of the pooled comparison
+    rather than divided by ``|reference|`` (~5x on a rescaled BERTScore near 0.19; D-039)."""
     out = {}
     for key, v in values.items():
         ref, zs = reference.get(key), (zero_shot or {}).get(key)
-        if zs is not None and ref is not None and ref - zs > 0:
-            out[key] = (v - zs) / (ref - zs)
-        else:
-            out[key] = v / (abs(ref) if ref else 1.0)
+        if zs is not None:
+            if ref is not None and ref - zs > 0:
+                out[key] = (v - zs) / (ref - zs)
+            continue
+        out[key] = v / (abs(ref) if ref else 1.0)
     return out
 
 

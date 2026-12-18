@@ -715,8 +715,9 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
                     ids, mask = _encode_prompts(study, texts)
                     weights = router.weights_for(pooled_prompt(routed.embedding, ids, mask)).detach().cpu()
                 memory[task_id] = {"texts": texts, "weights": weights}
-                record["reflection_kl"] = sapt_reflect(study, routed, {t: m for t, m in memory.items() if t != task_id},
-                                                       settings)
+                # Past and current pseudo-samples are reflected jointly (Zhao et al., ACL 2024, S3.3):
+                # without the current task, every step only pushes its own key's weight down (D-039).
+                record["reflection_kl"] = sapt_reflect(study, routed, memory, settings)
             finally:
                 routed.teardown()
             method_file = ("sapt", root / f"sapt-after-{index:02d}.pt")

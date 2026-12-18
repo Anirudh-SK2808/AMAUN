@@ -1575,6 +1575,61 @@ dialog) no longer have Study 1's split digests. The config hash changes: every r
 Phase 0 (the evening run of 2026-12-18, Phases 0-2, is archived, not reported). Disclosed in the paper
 as a protocol amendment with this table.
 
+## D-039 — Whole-split sampling windows for ordered corpora; SQuAD v2 rows held by qa; middle truncation and label slack for every Study 2 task; four code faults
+
+**Status:** `RESOLVED` 2026-12-19 — decided by the authors after the checks below; before any
+hypothesis-bearing phase (Phases 3-7) of any Study 2 run.
+
+**Findings (run host, 2026-12-19, commit `e96961d`'s splits and tokenizers).**
+
+1. *DBpedia's training data was one class.* Rows are drawn through a 25 000-row streaming shuffle window;
+   DBpedia-14's single upstream shard is sorted by class (40 000 rows per class in train, 5 000 in test).
+   TRAIN, VALIDATION and SUPPORT were 100 % `Company` (6 000 / 750 / 750 rows) and TEST held 5 of the 14
+   classes. The adapter would learn one answer, and every VALIDATION-based decision for the task was
+   meaningless (D-038's DBpedia row above was measured on Company-only rows). The label balance of the
+   other nine label tasks is normal (largest class 50-63 %, as upstream).
+2. *SQuAD v2's window covered a quarter of its articles* (upstream grouped by article): TRAIN had 24 %
+   unanswerable questions against 33 % upstream. Its answerable rows are SQuAD v1.1's, which `qa` and
+   `qa-B` train on under another instruction, so squad_v2's SUPPORT and VALIDATION held rows the
+   `seed-qa` adapters had memorised -- a bias towards REUSE on exactly the look-alike trap built to
+   tempt it. The content audit missed it: it hashes the rendered prompt, instruction included.
+3. *Eight tasks cut an over-long prompt at its head* (nli, irony, hate, dbpedia, topic, rotten, fewnerd,
+   gsm8k), dropping the question and the chat template's assistant header. Rows over the cap: at most
+   0.22 % per task on every backbone except hate (Qwen 1.15 %, 20 of 300 TEST rows; Ministral 7 of 300).
+4. *Label caps.* Every label fits its cap on every tokenizer (longest: Ministral "EducationalInstitution"
+   5 of 6 tokens, "Sci/Tech" 4 of 4); on Qwen (live, 150 VALIDATION rows per task) the scores at the
+   caps equal those at 16 tokens. No fault, but no slack for a decorated answer.
+5. *NER format* (review claim): not confirmed -- no bullets or markdown in 300 Qwen answers, 2-3 in 450
+   Ministral answers; the zero-shot failures are content (reversed `span: TYPE`, invented types, "None"
+   on sentences with entities). No change.
+6. *Code faults found in review:* (a) the task embedding (`backbone_mean_hidden`) ran through the
+   run's one in-place LoRA injection with whichever adapter was loaded last, not the frozen backbone;
+   (b) SAPT's reflection excluded the task just trained, so every step pushed its own key's weight
+   down before its arrival score; (c) the stream report divided an interval-scale task whose reference
+   arm did not beat zero-shot (Qwen's ELI5) by |reference| (~5x); (d) Phase 5 did not charge
+   `amaun_train_first` (or a probe-first FUSE / CREATE turned into BACKBONE / REUSE at the cap) for the
+   temporary adapter it trained and discarded.
+
+**Decision.** `study2.yaml` only (Study 1 untouched): `data.task_shuffle_buffer_size` (DBpedia 600 000,
+SQuAD v2 140 000: windows over the whole upstream split); `data.exclude_rows_of: {squad_v2: [qa, qa-B]}`
+(rows whose prompt minus its instruction line, and target, match a qa / qa-B row leave squad_v2's pool;
+TEST untouched; squad_v2's `train_pool` 9 000 -> 10 500 for slack); `prompt_truncation: middle` for the
+eight tasks (all 24 now cut in the middle); label caps 4 -> 8 (sentiment, sentiment-B, topic, yelp,
+rotten, irony, hate, nli, boolq) and DBpedia 6 -> 10 (zero cost when the model stops after the label).
+Code: (a) the embedding sets every LoRA layer's bypass flag for its forward (as `MergedWeights.apply`);
+(b) SAPT reflects past and current pseudo-samples jointly (Zhao et al., ACL 2024, S3.3); (c) such a task
+is left out of the pooled stream comparison; (d) those decisions are charged. *Test:* `tests/test_d039.py`.
+
+**Consequences.** DBpedia and SQuAD v2 are re-drawn (new snapshots, streamed once from the Hub); the
+config hash changes, so every run starts again from Phase 0 (the D-038 restart of 2026-12-19 02:38,
+Phase 0 only, is discarded). Not changed, recorded for the paper: billsum's 128-token target cap cuts
+72 % of references and 99.9 % of its prompts exceed 768 tokens (middle-cut); sum / domain prompts exceed
+their caps 83-84 % (as Study 1); `compress_val`'s `training_seconds` counts only the executed fusion,
+not the up-to-6 candidates it trained (recomputable from the logged `decision_seconds`); fused adapters
+keep their host's task embedding and only `MergeCount` / `TasksServed` change after Phase 1; FinQA has
+1.9 % yes/no targets; `effect_size_d` ignores clustering and the 1-seed caveat is missing from the
+Gemma / Ministral TOST rows of the markdown report (reporting, fixable after the runs).
+
 ## Summary
 
 | ID | Topic | Status | Blocks |
@@ -1617,3 +1672,4 @@ as a protocol amendment with this table.
 | D-036 | ELI5 judged by its gain over zero-shot in Phase 3, Phase 5's forgetting and compress_val (review #7); divergence features kept on 2 probe examples, as in Study 1 (review #8) | RESOLVED 2026-12-18 (decided by the authors) | — |
 | D-037 | Second review fixes: InfLoRA memory/device, launcher resume, vLLM export dirs, baseline resume, chunked eval losses, SAPT reflection, federated arm parity, ELI5 in amaun_v2/cap rule/report, B2-B7, baseline parity (AMAUN's init and dropout); D-033 amended (backbone-balanced pooled row, per-backbone seed gate, task-clustered federated bootstrap, gain scale for ELI5) | RESOLVED 2026-12-18 (decided by the authors; irony/GSM8K slack open for day one) | — |
 | D-038 | Answer-format lines for the label, extractive-QA, FinQA and dialogue prompts; GSM8K's answer cap 512 (zero-shot answers ran past the cap or missed the metric's format) | RESOLVED 2026-12-19 (decided by the authors on VALIDATION measurements; all runs restart) | — |
+| D-039 | Whole-split windows for DBpedia / SQuAD v2, SQuAD v2 rows held by qa removed, middle truncation and label slack for all Study 2 tasks; frozen task embedding, SAPT joint reflection, ELI5 scaling, train-first charge | RESOLVED 2026-12-19 (decided by the authors; all runs restart) | — |

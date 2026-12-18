@@ -27,7 +27,8 @@ from amaun.data.splits import SplitName, TaskSplits
 _GLOBAL_DATA_KEYS = ("provider", "seed", "split_ratios", "split_caps", "split_caps_strict", "sampling",
                      "shuffle_buffer_size", "smoke_max_examples_per_split", "synthetic_pool_size",
                      "synthetic_test_size")
-_PER_TASK_DATA_KEYS = ("volumes", "task_split_ratios", "task_split_caps", "task_split_counts")
+_PER_TASK_DATA_KEYS = ("volumes", "task_split_ratios", "task_split_caps", "task_split_counts",
+                       "task_shuffle_buffer_size", "exclude_rows_of")
 
 
 def load_reference(run_dir: str | Path) -> dict[str, Any]:

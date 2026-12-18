@@ -11,6 +11,22 @@ from typing import Any, Mapping, Sequence
 from amaun.continual import study_criteria as criteria
 
 
+def _temp_trained(policy: str, decision: Mapping[str, Any]) -> bool:
+    """Whether the decision was taken after training the temporary adapter (D-039).
+
+    Study 2's decisions say so (``temp_trained``).  Of the Study 1 policies, ``amaun_train_first``
+    always trains it first (train_then_decide, D-020), and ``amaun`` / ``amaun_v0`` train it from
+    their FUSE step on (``step`` >= 2), so a FUSE or CREATE that the cap turns into BACKBONE or
+    REUSE has paid for an adapter it does not keep."""
+    if "temp_trained" in decision:
+        return bool(decision["temp_trained"])
+    if policy == "amaun_train_first":
+        return True
+    if policy in ("amaun", "amaun_v0"):
+        return int(decision.get("step") or 1) >= 2
+    return False
+
+
 def cap_label(cap: int | None) -> str:
     return "no_cap" if cap is None else f"cap_{cap}"
 
@@ -68,9 +84,9 @@ def score_task(options: Mapping[str, Mapping[str, Any]], decisions: Mapping[str,
             continue
         # C1 (FR-S1.2): a decision taken after training the temporary adapter pays for it when the
         # executed option does not keep that adapter (BACKBONE, REUSE).  CREATE and FUSE options
-        # already include it.  Only decisions that say so are charged (Study 1 policies are not).
+        # already include it.  Study 1 policies that trained it first are charged too (D-039).
         extra = 0.0
-        if decision.get("temp_trained") and executed.partition(":")[0] in (criteria.BACKBONE, "REUSE"):
+        if _temp_trained(name, decision) and executed.partition(":")[0] in (criteria.BACKBONE, "REUSE"):
             extra = float(create.training_seconds)
         quality = criteria.decision_quality(executed, measures, oracle["option"], equivalence=equivalence,
                                             forgetting=forgetting, zero_shot=zs, cost_basis=cost_basis,

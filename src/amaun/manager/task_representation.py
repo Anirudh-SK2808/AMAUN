@@ -92,6 +92,23 @@ def _backbone_mean_hidden(
     """Mean (or last) last-layer hidden state over support prompts."""
     model, tokenizer, device = backbone.model, backbone.tokenizer, backbone.device
     model.eval()
+    # The backbone carries the run's one in-place LoRA injection, holding whichever adapter was
+    # trained or loaded last; the task embedding is the FROZEN backbone's (D-039).  The layers'
+    # own bypass flag, as MergedWeights.apply uses: no parameter or requires_grad is touched.
+    lora_layers = [m for m in (model.modules() if hasattr(model, "modules") else ())
+                   if hasattr(m, "_disable_adapters") and hasattr(m, "base_layer")]
+    previous = [m._disable_adapters for m in lora_layers]
+    for module in lora_layers:
+        module._disable_adapters = True
+    try:
+        return _mean_hidden(model, tokenizer, device, examples, pooling=pooling, max_tokens=max_tokens)
+    finally:
+        for module, flag in zip(lora_layers, previous):
+            module._disable_adapters = flag
+
+
+def _mean_hidden(model: Any, tokenizer: Any, device: Any, examples: Sequence[Example], *,
+                 pooling: str, max_tokens: int) -> list[float]:
     accumulated: torch.Tensor | None = None
     counted = 0
     for example in examples:

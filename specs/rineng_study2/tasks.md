@@ -311,4 +311,17 @@
   changed for exactly the 16 tasks whose prompts changed; the 8 others (sum, xsum, billsum, instr,
   longform, ner, fewnerd, gsm8k) are byte-identical to before. The pre-D-038 runs are archived on the
   host (`results/actual/pre-d038-041c56a`, `adapters/actual/pre-d038-041c56a`).
+- [x] Sampling, overlap and truncation amendment (D-039, 2026-12-19). DBpedia's TRAIN / VALIDATION /
+  SUPPORT were Company-only (class-sorted upstream, 25 000-row window); SQuAD v2's window covered a
+  quarter of its articles and held SQuAD v1.1 rows that qa / qa-B train on. Whole-split windows for both,
+  qa / qa-B rows removed from squad_v2's pool, middle truncation for all 24 tasks, label caps 8 (DBpedia
+  10). Code: frozen-backbone task embedding (LoRA bypassed), SAPT reflects the current task too, ELI5
+  left out of the pooled stream comparison when its reference has no gain, train-first decisions
+  charged for the discarded adapter. *Test:* `tests/test_d039.py`.
+- [x] `--prepare-only` on the run host with D-039 (2026-12-19): EXIT=0, none blocked, leakage and content
+  audits clean. DBpedia has all 14 classes in every split (largest 7.9-10 %); squad_v2 dropped 1 416 pool
+  rows held by qa / qa-B and none remain in TRAIN / VALIDATION / SUPPORT (unanswerable share 38-39 %, up
+  from 33 % upstream because only answerable rows leave; TEST, from v2's validation split, keeps 4 rows
+  that are also qa TEST rows -- no training on either). Suite: 720 passed (macOS). The D-038 Qwen runs
+  of 02:38 (Phase 0 only) are archived (`results/actual/pre-d039-e96961d`); every run restarts.
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).

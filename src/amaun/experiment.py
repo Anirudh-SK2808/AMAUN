@@ -9,6 +9,7 @@ different seed -- and that difference would be invisible in the results.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
@@ -174,6 +175,16 @@ def _task_volumes(cfg_volumes: Mapping[str, Any] | None, task_id: str) -> dict[s
     }
 
 
+def prompt_body(example: Any) -> str:
+    """The rendered prompt without its first line (the task's instruction) plus the target.
+
+    Two tasks built from the same rows under different instructions (``qa`` on SQuAD v1.1,
+    ``squad_v2`` on SQuAD v2.0, whose answerable rows are v1.1's) share this key; their
+    ``content_hash`` differs because the instruction is part of the prompt (D-039)."""
+    body = example.prompt.split("\n", 1)[1] if "\n" in example.prompt else example.prompt
+    return hashlib.sha256(f"{body}\x00{example.target}".encode()).hexdigest()
+
+
 def _sampling_settings(data_cfg: Mapping[str, Any], volumes: Mapping[str, Any], task_id: str
                        ) -> tuple[str, int | None]:
     """Read ``data.sampling`` / ``data.shuffle_buffer_size`` (both mandatory, D-016)."""
@@ -186,6 +197,11 @@ def _sampling_settings(data_cfg: Mapping[str, Any], volumes: Mapping[str, Any], 
         )
     sampling = str(sampling)
     buffer_size = data_cfg.get("shuffle_buffer_size")
+    # D-039: a corpus whose upstream rows are ordered (DBpedia is sorted by class in blocks of
+    # 40 000) needs a window covering its whole split, or the sample is drawn from its head.
+    override = (data_cfg.get("task_shuffle_buffer_size") or {}).get(task_id)
+    if override is not None:
+        buffer_size = override
     if sampling == "shuffled_buffer":
         if buffer_size is None:
             raise ConfigError(
@@ -261,6 +277,7 @@ def prepare_data(cfg: ResolvedConfig, *, task_ids: Sequence[str] | None = None) 
     task_counts_cfg = data_cfg.get("task_split_counts") or {}
     # Content hashes of each task's pool and TEST rows, so a duplicate task can exclude them.
     loaded_contents: dict[str, set[str]] = {}
+    loaded_bodies: dict[str, set[str]] = {}
     duplicates: dict[str, str] = {}
     for task in tasks:
         original = task.duplicate_of
@@ -348,6 +365,21 @@ def prepare_data(cfg: ResolvedConfig, *, task_ids: Sequence[str] | None = None) 
             raise PreconditionError(f"unknown data.provider '{provider}'")
 
         loaded_contents[task.task_id] = {e.content_hash for e in pool} | {e.content_hash for e in test}
+        loaded_bodies[task.task_id] = {prompt_body(e) for e in pool} | {prompt_body(e) for e in test}
+        # D-039: rows another task already holds under a different instruction (SQuAD v2's
+        # answerable rows are SQuAD v1.1's) leave this task's pool; TEST is never changed.
+        sources = (data_cfg.get("exclude_rows_of") or {}).get(task.task_id) or []
+        if sources:
+            missing = [source for source in sources if source not in loaded_bodies]
+            if missing:
+                raise ConfigError(
+                    f"data.exclude_rows_of.{task.task_id} names {missing}, which must be loaded "
+                    f"earlier in datasets.order")
+            held = set().union(*(loaded_bodies[source] for source in sources))
+            before = len(pool)
+            pool = [e for e in pool if prompt_body(e) not in held]
+            provenance.update({"exclude_rows_of": list(sources),
+                               "excluded_rows_held_by_other_tasks": before - len(pool)})
         if original is not None:
             # Rows of the original's pool or TEST (IMDb repeats some reviews across its upstream
             # splits) never enter the duplicate's pool; the duplicate's TEST is the original's.

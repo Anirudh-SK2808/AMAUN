@@ -23,25 +23,43 @@ datasets:
   # D-038 (authors, 2026-12-19): answer-format lines, measured on VALIDATION only (zero-shot
   # answers ran past the answer cap or were sentences where the metric expects a label, span or
   # number). Duplicates inherit: sentiment-B from sentiment, qa-B from qa. GSM8K: the cap only.
+  # D-039 (authors, 2026-12-19): every task cuts an over-long prompt in the middle, keeping the chat
+  # template's assistant header (8 tasks still cut the head); label caps leave >= 3 tokens of slack
+  # on every backbone (the longest label is 5 tokens: Ministral's EducationalInstitution).
   tasks:
     sentiment:
       prompt_template: "Classify the sentiment of the following movie review as positive or negative. Answer with only the label, nothing else.\n\nReview:\n{text}\n\nSentiment:"
+      max_target_tokens: 8
     topic:
       prompt_template: "Classify the topic of the following news article as World, Sports, Business or Sci/Tech. Answer with only the label, nothing else.\n\nArticle:\n{text}\n\nTopic:"
+      max_target_tokens: 8
+      prompt_truncation: middle
     yelp:
       prompt_template: "Classify the sentiment of the following review as positive or negative. Answer with only the label, nothing else.\n\nReview:\n{text}\n\nSentiment:"
+      max_target_tokens: 8
     rotten:
       prompt_template: "Classify the sentiment of the following movie review as positive or negative. Answer with only the label, nothing else.\n\nReview:\n{text}\n\nSentiment:"
+      max_target_tokens: 8
+      prompt_truncation: middle
     irony:
       prompt_template: "Classify the following tweet as ironic or not ironic. Answer with only the label, nothing else.\n\nTweet:\n{text}\n\nLabel:"
+      max_target_tokens: 8
+      prompt_truncation: middle
     hate:
       prompt_template: "Classify the following tweet as hateful or not hateful. Answer with only the label, nothing else.\n\nTweet:\n{text}\n\nLabel:"
+      max_target_tokens: 8
+      prompt_truncation: middle
     dbpedia:
       prompt_template: "Classify the following Wikipedia entry as one of: Company, EducationalInstitution, Artist, Athlete, OfficeHolder, MeanOfTransportation, Building, NaturalPlace, Village, Animal, Plant, Album, Film, WrittenWork. Answer with only the label, nothing else.\n\nTitle: {title}\n\nText:\n{content}\n\nCategory:"
+      max_target_tokens: 10
+      prompt_truncation: middle
     nli:
       prompt_template: "Does the premise entail the hypothesis? Answer entailment, neutral or contradiction. Answer with only the label, nothing else.\n\nPremise: {premise}\nHypothesis: {hypothesis}\n\nAnswer:"
+      max_target_tokens: 8
+      prompt_truncation: middle
     boolq:
       prompt_template: "Answer the question with yes or no, using the passage. Answer with only the label, nothing else.\n\nPassage:\n{passage}\n\nQuestion: {question}?\n\nAnswer:"
+      max_target_tokens: 8
     domain:
       prompt_template: "You are a financial analyst. Use the context to answer. Answer with only the final number.\n\nContext:\n{context}\n\nQuestion: {question}\n\nAnswer:"
     qa:
@@ -52,8 +70,11 @@ datasets:
       prompt_template: "Answer the question using only the context. If the context does not contain the answer, answer unanswerable. Otherwise answer with a short span copied from the context.\n\nContext:\n{context}\n\nQuestion: {question}\n\nAnswer:"
     dialog:
       prompt_template: "Continue the conversation naturally. Reply with only the next line of the conversation.\n\n{history}\n\nResponse:"
+    fewnerd:
+      prompt_truncation: middle
     gsm8k:
       max_target_tokens: 512      # was 256: 55-65 % of zero-shot solutions ran past it
+      prompt_truncation: middle
   order: [sum, xsum, qa, qa-B, domain, sentiment, sentiment-B, instr, longform, dialog, ner, topic,
           yelp, rotten, adv_qa, billsum, fewnerd, irony, hate, squad_v2, dbpedia, gsm8k, nli, boolq]
 
@@ -67,6 +88,16 @@ data:
     domain: {train: 5656, validation: 250, support: 250}
     irony: {train: 2062, validation: 400, support: 400}
     gsm8k: {train: 5973, validation: 750, support: 750}
+  # D-039: DBpedia's upstream rows are sorted by class (40 000 per class in train, 5 000 in test) and
+  # SQuAD v2's by article, so a 25 000-row window drew TRAIN/VALIDATION/SUPPORT from Company alone and
+  # TEST from 5 of the 14 classes. Their windows cover the whole upstream split (560 000 / 130 319).
+  task_shuffle_buffer_size:
+    dbpedia: 600000
+    squad_v2: 140000
+  # D-039: SQuAD v2's answerable rows are SQuAD v1.1's, which qa / qa-B train on under another
+  # instruction; such rows leave squad_v2's pool (TEST, from v2's validation split, is untouched).
+  exclude_rows_of:
+    squad_v2: [qa, qa-B]
   volumes:
     topic:    {train_pool: 9000, test: 300, test_split: test}
     yelp:     {train_pool: 9000, test: 300, test_split: test}
@@ -76,7 +107,7 @@ data:
     fewnerd:  {train_pool: 9000, test: 300, test_split: test}
     irony:    {train_pool: 2862, test: 300, test_split: test}
     hate:     {train_pool: 9000, test: 300, test_split: test}
-    squad_v2: {train_pool: 9000, test: 300, test_split: validation}
+    squad_v2: {train_pool: 10500, test: 300, test_split: validation}   # D-039: slack for exclude_rows_of
     dbpedia:  {train_pool: 9000, test: 300, test_split: test}
     gsm8k:    {train_pool: 7473, test: 300, test_split: test}
     nli:      {train_pool: 9000, test: 300, test_split: test}
