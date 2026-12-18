@@ -393,9 +393,14 @@ def _build_study2():
     study.full = FullStudyConfig.from_config(cfg, lora_learning_rate=train_cfg.learning_rate)
     study.s2 = Study2Config.from_config(cfg.section("study2"))
     layer = SimpleNamespace(lora_A={"default": torch.nn.Linear(8, 2)}, lora_B={"default": torch.nn.Linear(2, 8)})
-    study.peft_model = torch.nn.ModuleDict()
+    # A backbone of 4 linear layers (4 x 64 x 64 weights), an embedding table and a vision tower:
+    # only the text path's linear weights price a branch.
+    study.peft_model = torch.nn.ModuleDict({
+        "embed": torch.nn.Embedding(1000, 64),
+        "layers": torch.nn.ModuleList([torch.nn.Linear(64, 64) for _ in range(4)]),
+        "vision_tower": torch.nn.Linear(64, 64)})
     study.runner = SimpleNamespace(train_cfg=train_cfg)
-    study.backbone = SimpleNamespace(frozen_parameter_count=10_000)
+    study.backbone = SimpleNamespace(frozen_parameter_count=7)          # tensors, not weights: unused
     import amaun.adapters.lora as lora_module
     return study, cfg, layer, lora_module
 
@@ -415,11 +420,14 @@ def test_study2_workload_prices_every_item_on_its_path(monkeypatch):
     assert not [i for i in p6 if i.note == "cap event VALIDATION / re-evaluation"]
     # Every fusion is priced with its one-off set-up.
     assert sum(i.count for i in items if i.kind == "fusion_setup") > 0
-    # Baseline branches cost more as frozen branches accumulate.
+    # Baseline branches cost more as frozen branches accumulate: each frozen branch adds its weights
+    # over the backbone's linear weights (32 / 16 384 here), not its weights over a tensor count.
+    assert study._branch_compute_ratio() == 32 / (4 * 64 * 64)
     olora = [i.count / study._training_steps(i.task) for i in p6 if i.note == "olora branch"]
     per_order = len(study.stream_order(study.active_orders()[0]))
     first = olora[:per_order]                     # one order's stream: branch i trains through i branches
     assert first == sorted(first) and first[-1] > first[0]
+    assert first[-1] == 1 + (per_order - 1) * 32 / (4 * 64 * 64) < 1.1
 
 
 def test_study1_workload_uses_only_kinds_its_probe_prices():

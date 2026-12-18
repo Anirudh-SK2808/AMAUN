@@ -230,4 +230,15 @@
   scoring at batch 32 (±40 %; 850 at batch 8), about 15 days on two. Seed 1234 (three stream orders) likely exceeds the 96 h per-run budget on Gemma and
   Ministral, and the registered fallback covers only seeds 2345 and 3456. Per-run cap raised to
   240 h (authors, 2026-12-17; D-032 "Per-run time cap"), above Ministral seed 1234's ~215 h.
+  Phase 0 on the run host (test VM, `/root/amaun-study2`, `--stop-after P0`, 2026-12-18), all five
+  registered runs. Attempt 1 (15:40-17:00, `d21639e`): every run aborted, its memory checks passed
+  (vLLM shares 0.37 / 0.45), but BERTScore's encoder (`FacebookAI/roberta-large@722cf37`) was not on
+  the host, so the BERTScore check and the timing probe failed. Fetched (weights, config, tokenizer;
+  sha256 of the weights equals the Hub's LFS id; offline load ok; only the unused pooler is missing).
+  Attempt 2 (18:01, shares 0.41 / 0.55): Qwen seed 1234 passed every check but the projection,
+  P1 1.5 h, P2 2.5 h, P3 13.6 h, P5 10.8 h, P7 0.2 h and **P6 4.75 M h**: the baselines' branch cost
+  divided LoRA weights by `frozen_parameter_count`, which counts tensors (338), not weights (ratio
+  54 629 instead of 0.012 on Qwen). Fixed: the ratio uses the backbone's linear-layer weights
+  (embeddings and vision / audio towers excluded). *Test:*
+  `tests/test_code_review_fixes.py::test_study2_workload_prices_every_item_on_its_path`.
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).

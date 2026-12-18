@@ -268,12 +268,22 @@ class Study2(FullStudy):
         return items
 
     def _branch_compute_ratio(self) -> float:
-        """Compute of one extra LoRA branch relative to the backbone's (parameters per token): what each
-        frozen branch adds to an O-LoRA / InfLoRA / SAPT step."""
+        """Compute of one extra LoRA branch relative to the backbone's (weights multiplied per token):
+        what each frozen branch adds to an O-LoRA / InfLoRA / SAPT step.  The backbone's side is its
+        linear layers' weights -- embeddings are lookups, and the vision / audio towers of Gemma 4 and
+        Ministral 3 do not run on text.  (``backbone.frozen_parameter_count`` counts parameter
+        *tensors*, not weights: dividing by it priced a branch at ~10^4 backbone steps.)"""
+        import torch
+
         from amaun.adapters.lora import iter_lora_modules
         lora = sum(m.lora_A["default"].weight.numel() + m.lora_B["default"].weight.numel()
                    for _, m in iter_lora_modules(self.peft_model))
-        return lora / max(1, int(self.backbone.frozen_parameter_count))
+        skip = ("lora_", "vision", "audio", "multi_modal")
+        base = sum(m.weight.numel() for name, m in self.peft_model.named_modules()
+                   if isinstance(m, torch.nn.Linear) and not any(k in name for k in skip))
+        if base <= 0:
+            raise PreconditionError("no backbone linear layers to price a LoRA branch against")
+        return lora / base
 
     def _timing_probe(self) -> dict[str, Any]:
         """Study 1's probe, re-priced for the paths Study 2 runs (code_review.md section 1): validation
