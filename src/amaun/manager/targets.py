@@ -53,6 +53,12 @@ class SupervisionExample:
     beneficial: bool
     # C5 (FR-S5.3): the task the candidate (host) adapter serves, for both-role holdout.
     host_task: str | None = None
+    # Every task the host serves (a fused host serves two): a both-role holdout of any of them
+    # removes the pair from training (code review #5).  Empty: ``host_task`` alone.
+    host_tasks: tuple[str, ...] = ()
+
+    def all_host_tasks(self) -> tuple[str, ...]:
+        return self.host_tasks or ((self.host_task,) if self.host_task is not None else ())
 
     def target_vector(self, heads: Sequence[str] = OUTCOME_HEADS) -> list[float]:
         missing = [head for head in heads if head not in self.targets]

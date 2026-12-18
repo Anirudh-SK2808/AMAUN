@@ -43,7 +43,6 @@ import torch.nn as nn
 
 from amaun.adapters.delta import AdapterDelta, LayerDelta
 from amaun.adapters.lora import iter_lora_modules, zero_delta_
-from amaun.continual import study_criteria as criteria
 from amaun.data.loaders import BatchPlan, GuardedLoader
 from amaun.data.preprocess import IGNORE_INDEX
 from amaun.data.splits import SplitName, evaluator_guard, trainer_guard
@@ -661,7 +660,8 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
         study.ckpt.save_unit(state_key, state, elapsed=study._elapsed())
 
     final = {t: evaluate(t, f"{name}:{t}:final") for t in order}
-    forgetting = {t: criteria.relative_drop(state["arrival"][t], final[t]) for t in order}
+    from amaun.continual.sequential_stream import stream_forgetting
+    forgetting = {t: stream_forgetting(study, name, t, state["arrival"][t], final[t]) for t in order}
     branch_bytes = sum(b.storage_bytes() for b in branches)
     router_bytes = sum(p.numel() * 4 for p in router.parameters()) if router is not None else 0
     return {

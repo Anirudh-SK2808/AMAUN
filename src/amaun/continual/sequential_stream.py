@@ -30,8 +30,9 @@ Each step is checkpointed (fused adapters are written to disk), so a restart res
 from __future__ import annotations
 
 import copy
+import dataclasses
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from amaun.adapters.delta import AdapterDelta
 from amaun.adapters.metadata import AdapterOrigin
@@ -84,11 +85,52 @@ def _materialise(study: Any, item: dict[str, Any]) -> AdapterEntry:
     metadata.tasks_served = list(item["tasks_served"])
     if source.startswith("file:"):
         metadata.origin = AdapterOrigin.FUSED.value
+    if "merge_count" in item:      # code review #2: as the repository counts merges (fuse +1, compress i+j+1)
+        metadata.merge_count = int(item["merge_count"])
     return AdapterEntry(delta=delta, metadata=metadata)
 
 
+def _reuse(prebuilt: dict[str, Any] | None, executed: str, fused_id: str) -> tuple[AdapterDelta, dict] | None:
+    """compress_val's own fusion of the option it chose and now executes, renamed for the stream:
+    the adapter it measured on VALIDATION, instead of a second fusion of the same inputs."""
+    if not prebuilt or prebuilt["option"] != executed:
+        return None
+    return dataclasses.replace(prebuilt["delta"], adapter_id=fused_id), prebuilt["fusion"]
+
+
+def stream_forgetting(study: Any, name: str, task_id: str, arrival: float, final: float) -> float:
+    """Forgetting of one task over a stream: D-027's gain retention for an interval-scale metric
+    (over the zero-shot TEST score, on the stream's engine), else the relative drop.  Every Phase 6
+    arm uses it, the continual-LoRA baselines included (code review #7)."""
+    if study.tasks[task_id].primary_score in criteria.INTERVAL_SCALE_METRICS:      # D-027
+        zero_shot = study._measure(None, task_id, split=SplitName.TEST, n=study._examples("test", task_id),
+                                   label=f"stream:{name}:{task_id}:zero_shot",
+                                   engine=study.stream_test_engine)["primary_score"]
+        return criteria.gain_drop(arrival, final, zero_shot)
+    return criteria.relative_drop(arrival, final)
+
+
+def compressed_id(name: str, index: int) -> str:
+    """The id of the adapter a stream's compression at step ``index`` produces: one compression per
+    step, and no '+', so a later ``COMPRESS:keep+merged`` naming it stays parseable (code review #1)."""
+    return f"stream-{name}-compressed-{index:02d}"
+
+
+def compress_pair(target: str, ids: Sequence[str]) -> tuple[str, str]:
+    """``(keep, merged)`` of a ``COMPRESS:keep+merged`` target, matched against the stored adapter ids
+    (an id from an earlier run may itself contain '+')."""
+    matches = [(a, b) for a in ids for b in ids if a != b and f"{a}+{b}" == target]
+    if len(matches) != 1:
+        raise ValueError(f"COMPRESS target {target!r} matches {len(matches)} stored pairs")
+    return matches[0]
+
+
 def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
-               order: list[str] | None = None) -> dict[str, Any]:
+               order: list[str] | None = None, fork_into: Sequence[tuple[str, int]] = ()) -> dict[str, Any]:
+    """One stream of ``order`` under ``policy``.  ``fork_into`` (uncapped streams only): for each
+    ``(capped_name, cap)``, the state at the first step whose repository already holds ``cap``
+    adapters is written as that capped stream's starting state.  Until then the capped stream would
+    make the same decisions (the cap has not bound), so it starts there instead of repeating them."""
     cfg = study.full.stream
     order = list(order if order is not None else cfg["order"])
     naive = bool(cfg.get("reevaluate_all_each_step", False))
@@ -110,8 +152,30 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
                               label=f"stream:{name}:{task_id}:{state['serving'].get(task_id) or 'backbone'}",
                               engine=study.stream_test_engine)["primary_score"]
 
+    pending_forks = [(n, c) for n, c in fork_into
+                     if not study.ckpt.has_unit(f"P6:{n}:state") and not study.ckpt.has_unit(f"P6:{n}")]
+
+    def size_at_start(step: int) -> int:
+        if step == state["step"]:
+            return len(state["entries"])
+        return state["trajectory"][step - 1]["repository_size"] if step else 0
+
+    def fork(at_step: int) -> None:
+        """Hand each pending capped stream this state if ``at_step`` is the first step its cap binds
+        (or the stream ended with the cap never binding).  A fork point that passed before this
+        session (a run resumed from an older checkpoint) forks nothing: that capped stream runs whole."""
+        for capped, capped_cap in list(pending_forks):
+            first = next((i for i in range(min(at_step, len(order) - 1) + 1) if size_at_start(i) >= capped_cap), None)
+            if first is not None and first < at_step:
+                pending_forks.remove((capped, capped_cap))
+            elif first == at_step or (first is None and at_step == len(order)):
+                study.ckpt.save_unit(f"P6:{capped}:state", {**copy.deepcopy(state), "forked_from": name,
+                                                            "fork_step": at_step}, elapsed=study._elapsed())
+                pending_forks.remove((capped, capped_cap))
+
     for index in range(state["step"], len(order)):
         task_id = order[index]
+        fork(index)
         study.runner.ensure_representation(task_id)
         entries = [_materialise(study, item) for item in state["entries"]]
         own_delta, own_entry = task_adapter(study, task_id)
@@ -137,6 +201,7 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
                             decision["at_cap_option"], decision["at_cap"] = capped["option"], capped
             finally:
                 study.runner.repository = seeds
+        prebuilt = decision.pop("prebuilt", None)     # compress_val's measured fusion of its choice
         if at_cap and decision.get("at_cap_option") and decision["option"].partition(":")[0] == criteria.CREATE:
             executed = decision["at_cap_option"]
         elif decision["option"].partition(":")[0] in (criteria.COMPRESS, criteria.BACKBONE, "FUSE", "REUSE"):
@@ -147,15 +212,15 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
         changed: list[str] = []
         compression: dict[str, Any] | None = None
         if outcome == criteria.COMPRESS:
-            keep_id, merged_id = target.split("+")
+            keep_id, merged_id = compress_pair(target, [i["adapter_id"] for i in state["entries"]])
             keep_item = next(i for i in state["entries"] if i["adapter_id"] == keep_id)
             merged_item = next(i for i in state["entries"] if i["adapter_id"] == merged_id)
             keep = next(e for e in entries if e.adapter_id == keep_id)
             merged = next(e for e in entries if e.adapter_id == merged_id)
-            fused_id = f"stream-{name}-compressed-{index:02d}-{keep_id}+{merged_id}"[:160]
+            fused_id = compressed_id(name, index)
             # j's first task supplies the CE term; KD protects i's tasks (Algorithm 2 with j as "new").
-            fused, fusion = study._fuse_with(study.selected, keep, merged.delta, merged.metadata.tasks_served[0],
-                                             fused_id)
+            fused, fusion = _reuse(prebuilt, executed, fused_id) or study._fuse_with(
+                study.selected, keep, merged.delta, merged.metadata.tasks_served[0], fused_id)
             path = stream_dir / fused_id / "delta.pt"
             fused.save(path)
             changed = [t for t, a in state["serving"].items() if a in (keep_id, merged_id)]
@@ -163,6 +228,8 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
             base_task = keep_item.get("metadata_from") or keep_item["source"].partition(":")[2]
             state["entries"][position] = {"adapter_id": fused_id, "source": f"file:{path}", "metadata_from": base_task,
                                           "tasks_served": keep_item["tasks_served"] + merged_item["tasks_served"],
+                                          "merge_count": int(keep.metadata.merge_count or 0)
+                                          + int(merged.metadata.merge_count or 0) + 1,
                                           "fusion": {k: fusion[k] for k in ("wall_seconds", "stored_bytes",
                                                                              "alpha_summary")}}
             state["entries"].remove(merged_item)
@@ -190,7 +257,8 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
             item = next(i for i in state["entries"] if i["adapter_id"] == target)
             old = next(e for e in entries if e.adapter_id == target)
             fused_id = f"stream-{name}-fused-{index:02d}-{task_id}"
-            fused, fusion = study._fuse_with(study.selected, old, own_delta, task_id, fused_id)
+            fused, fusion = _reuse(prebuilt, executed, fused_id) or study._fuse_with(
+                study.selected, old, own_delta, task_id, fused_id)
             path = stream_dir / fused_id / "delta.pt"
             fused.save(path)
             changed = [t for t, a in state["serving"].items() if a == target]
@@ -199,6 +267,7 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
             state["entries"][position] = {"adapter_id": fused_id, "source": f"file:{path}",
                                           "metadata_from": base_task,
                                           "tasks_served": item["tasks_served"] + [task_id],
+                                          "merge_count": int(old.metadata.merge_count or 0) + 1,
                                           "fusion": {k: fusion[k] for k in ("wall_seconds", "stored_bytes",
                                                                              "alpha_summary")}}
             for t in changed + [task_id]:
@@ -225,17 +294,10 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
         state["step"] = index + 1
         study.ckpt.save_unit(state_key, state, elapsed=study._elapsed())
 
+    fork(len(order))     # a cap the uncapped stream never reached: the capped stream is this one
     entries = [_materialise(study, item) for item in state["entries"]]
     final = {t: evaluate(t, entries) for t in order}
-    def forgetting_of(task_id: str) -> float:
-        if study.tasks[task_id].primary_score in criteria.INTERVAL_SCALE_METRICS:      # D-027
-            zero_shot = study._measure(None, task_id, split=SplitName.TEST, n=study._examples("test", task_id),
-                                       label=f"stream:{name}:{task_id}:zero_shot",
-                                       engine=study.stream_test_engine)["primary_score"]
-            return criteria.gain_drop(state["arrival"][task_id], final[task_id], zero_shot)
-        return criteria.relative_drop(state["arrival"][task_id], final[task_id])
-
-    forgetting = {t: forgetting_of(t) for t in order}
+    forgetting = {t: stream_forgetting(study, name, t, state["arrival"][t], final[t]) for t in order}
     compressions = [{**event, "scores_at_end": {t: final[t] for t in event["affected_tasks"]}}
                     for event in state.get("compressions", [])]
     counts: dict[str, int] = {}
@@ -255,4 +317,7 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
         "reevaluation": "naive (every task every step)" if naive else "R3 (new + changed tasks, then all at the end)",
         "test_scoring": study.scoring_label(study.stream_test_engine),
         **({"compression_events": compressions} if compressions else {}),
+        # Steps before ``fork_step`` are the uncapped stream's own (the cap had not bound); their
+        # decisions are logged under that stream's name.
+        **({"forked_from": state["forked_from"], "fork_step": state["fork_step"]} if "forked_from" in state else {}),
     }

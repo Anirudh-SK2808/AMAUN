@@ -38,6 +38,7 @@ from amaun.adapters.lora import (
 from amaun.config import ResolvedConfig
 from amaun.data.loaders import BatchPlan, GuardedLoader
 from amaun.data.preprocess import masked_cross_entropy
+from amaun.training.checkpointing import embedding_hook_ids, remove_new_embedding_hooks
 from amaun.training.output_loss import lm_loss
 from amaun.data.registry import TaskSpec
 from amaun.data.splits import SplitAccessGuard, SplitName
@@ -226,6 +227,7 @@ def train_adapter(
     # Order-independence is asserted by tests/test_adapter_independence.py.
     set_all_seeds(seed)
 
+    hooks_before = embedding_hook_ids(backbone.model)
     if train_cfg.gradient_checkpointing:
         peft_model.gradient_checkpointing_enable()
         if hasattr(peft_model, "enable_input_require_grads"):
@@ -367,6 +369,7 @@ def train_adapter(
     # the LoRA layers out of the shared backbone and invalidate every other handle to it.
     if train_cfg.gradient_checkpointing and hasattr(backbone.model, "gradient_checkpointing_disable"):
         backbone.model.gradient_checkpointing_disable()
+    remove_new_embedding_hooks(backbone.model, hooks_before)     # code review #12: no hook outlives its training
 
     # Invariant I1.2: the backbone must be bit-identical after training.
     assert_fingerprint_unchanged(backbone.model, fingerprint_before, phase=f"train:{adapter_id}")

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -79,6 +80,15 @@ class StudyCheckpoint:
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(self.state, indent=1, default=str))
         os.replace(tmp, self.path)       # atomic: a crash mid-write never leaves a torn checkpoint
+        self._saved_at = time.monotonic()
+
+    def save_soon(self, *, elapsed: float | None = None, every_seconds: float = 60.0) -> None:
+        """Save unless the last save was under ``every_seconds`` ago (code review #13): the whole
+        checkpoint is rewritten on each save, so saving after every cached measurement grows
+        quadratically.  A crash loses at most ``every_seconds`` of cached measurements, which a resume
+        recomputes; units and phases still save at once."""
+        if time.monotonic() - getattr(self, "_saved_at", float("-inf")) >= every_seconds:
+            self.save(elapsed=elapsed)
 
     @property
     def resumes(self) -> list[dict[str, Any]]:

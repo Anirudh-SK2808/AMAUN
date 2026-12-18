@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import itertools
 import random
+import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
@@ -128,6 +129,9 @@ class Study2(FullStudy):
         super().__init__(**kwargs)
         self.s2 = Study2Config.from_config(self.cfg.section("study2"))
         self.s2.check_seed(self.cfg.backbone.name, self.cfg.seed)
+        # D-034's memory rule also covers the gradient probe of feature extraction (code review #3).
+        self.runner.probe_checkpointing = bool(self.runner.train_cfg.gradient_checkpointing)
+        self.runner.probe_loss_chunk = self.runner.train_cfg.output_loss_chunk
 
     def _fusion_checkpointing(self) -> bool:
         """D-034: fusion + KD follows ``training.gradient_checkpointing`` like every other training loop."""
@@ -136,6 +140,10 @@ class Study2(FullStudy):
     def _output_loss_chunk(self) -> int | None:
         """D-034: fusion's task loss follows ``training.output_loss_chunk`` like every other training loop."""
         return self.runner.train_cfg.output_loss_chunk
+
+    def _extra_preflight_checks(self) -> tuple[str, ...]:
+        """Code review #3: the gradient and divergence probes of feature extraction, at their batch sizes."""
+        return ("probe_step",)
 
     def active_orders(self) -> list[StreamOrder]:
         """The stream orders this run executes (its seed and backbone; D-034)."""
@@ -173,50 +181,173 @@ class Study2(FullStudy):
 
         steps = max((v.fusion.steps for v in self.full.fusion_grid if not v.reference), default=0)
         loss_n, probe_n = self.study.supervision_loss_examples, self.full.probe_examples
+        # Section 1: the inherited items priced on the paths Study 2 runs -- the temporary adapter's own
+        # probes once per feature extraction (probe_task), and each fusion's one-off set-up.
+        for item in list(items):
+            if item.kind == "probe_candidate":
+                add(item.phase, "probe_task", item.task, item.count if item.phase == "P3" else 1,
+                    "temporary adapter's own probes")
+            if item.kind == "fusion_step" and steps:
+                add(item.phase, "fusion_setup", item.task, item.count / steps, "one-off set-up per fusion")
         by_id = {a.adapter_id: a.task_id for a in seeds}
         for a, b, c in self.fused_host_triples():
             t_a, t_b, t_c = by_id[a], by_id[b], by_id[c]
-            add("P3", "fusion_step", t_a, steps, "build the fused host")
-            add("P3", "fusion_step", t_c, steps, "fused-host supervision pair")
+            for t, note in ((t_a, "build the fused host"), (t_c, "fused-host supervision pair")):
+                add("P3", "fusion_step", t, steps, note)
+                add("P3", "fusion_setup", t, 1, note)
             add("P3", "gen_example", t_c, 2 * self._examples("label", t_c), "fused + reuse on the new task")
             for t in (t_b, t_a):
                 add("P3", "gen_example", t, 2 * self._examples("label", t), "host tasks before/after")
                 add("P3", "loss_example", t, loss_n)
-            add("P3", "loss_example", t_c, 2 * loss_n + 2 * probe_n)
+            add("P3", "loss_example", t_c, 2 * loss_n, "validation losses")
+            add("P3", "quality_example", t_c, 2 * probe_n, "gate features")
             add("P3", "probe_candidate", t_c, 1)
+            add("P3", "probe_task", t_c, 1)
         draws, pool = self.full.reuse_gate_draws, self.s2.draw_pool
         for spec in self.study.evaluation_tasks:
             t = spec.task_id
             add("P5", "gen_example", t, probe_n, "temporary adapter SUPPORT probe (amaun_v2)")
             if draws:
                 add("P5", "gen_example", t, 2 * pool, "draw pool: backbone and temporary adapter")
-                add("P5", "loss_example", t, draws * (n + 1) * probe_n, "gate features per draw")
+                add("P5", "quality_example", t, draws * (n + 1) * probe_n, "gate features per draw")
         k_val = self.s2.validation_top_k
+        ratio = self._branch_compute_ratio()
         for order in self.active_orders():
             sequence = self.stream_order(order)
             for policy in self.s2.stream_policies:
+                if policy == "always_separate":
+                    continue        # own adapters (TEST cached across streams) or, at the cap, the backbone
                 for cap in self.s2.stream_caps:
                     if policy == "compress_val" and cap is None:
                         continue
+                    # A capped stream starts from its uncapped twin where its cap first binds (3A); where
+                    # that is is not known in advance, so every step is priced (an upper bound).
                     for i, t in enumerate(sequence):
-                        if policy != "always_separate":
-                            size = min(i, cap if cap is not None else i)
-                            add("P6", "gen_example", t, (size + 2) * probe_n, "SUPPORT probes (+ temporary)")
-                            add("P6", "loss_example", t, (size + 1) * probe_n, "gate features")
-                            add("P6", "probe_candidate", t, size, "utility features")
-                            add("P6", "gen_example", t, self._examples("test", t), "arrival TEST (upper bound)")
-                            if cap is not None and i >= cap:
-                                pairs = size * (size - 1) if policy == "amaun_v2" else 0
-                                add("P6", "probe_candidate", t, pairs, "stored-pair predictions (Eq. 17)")
-                                fusions = 2 * k_val if policy == "compress_val" else 1
-                                add("P6", "fusion_step", t, (fusions + 1) * steps, "cap event fusions")
-                                add("P6", "gen_example", t, (fusions * 3 + 2) * self._examples("label", t),
-                                    "cap event VALIDATION / re-evaluation")
-            for _method in (self.s2.baselines if order.baselines else []):
-                for t in sequence:
-                    add("P6", "train_step", t, self._training_steps(t), f"{_method} branch")
-                    add("P6", "gen_example", t, 2 * self._examples("test", t), f"{_method} arrival + final TEST")
+                        size, test = (min(i, cap) if cap is not None else i), self._examples("test", t)
+                        at_cap = cap is not None and i >= cap
+                        if policy == "compress_val":
+                            if at_cap:      # below the cap it CREATEs: nothing new to score
+                                add("P6", "gen_example", t, (size + 1) * probe_n, "SUPPORT probes (host choice)")
+                                add("P6", "quality_example", t, (size + 1) * probe_n, "gate features")
+                                add("P6", "fusion_step", t, 2 * k_val * steps, "top-k hosts and pairs (the chosen one is executed)")
+                                add("P6", "fusion_setup", t, 2 * k_val, "top-k hosts and pairs")
+                                add("P6", "gen_example", t, (6 * k_val + 2) * self._examples("label", t),
+                                    "VALIDATION of every measured option")
+                                add("P6", "stream_gen_example", t, 2 * test, "re-evaluation of the affected tasks")
+                            continue
+                        add("P6", "gen_example", t, (size + 2) * probe_n, "SUPPORT probes (+ temporary)")
+                        add("P6", "quality_example", t, (size + 1) * probe_n, "gate features")
+                        add("P6", "probe_task", t, 1, "utility features: temporary adapter")
+                        add("P6", "probe_candidate", t, size, "utility features")
+                        add("P6", "stream_gen_example", t, test, "arrival TEST (upper bound)")
+                        if size:            # at most one FUSE or COMPRESS per arrival (upper bound)
+                            add("P6", "fusion_step", t, steps, "merge (upper bound: one per arrival)")
+                            add("P6", "fusion_setup", t, 1, "merge (upper bound)")
+                            add("P6", "stream_gen_example", t, 2 * test, "re-evaluation after the merge (upper bound)")
+                        if policy == "amaun_v2" and at_cap:      # amaun's cap fallback is BACKBONE: no extra work
+                            add("P6", "probe_task", t, size, "stored-pair predictions (Eq. 17): merged adapter")
+                            add("P6", "probe_candidate", t, size * (size - 1), "stored-pair predictions (Eq. 17)")
+                    for t in sequence:
+                        add("P6", "stream_gen_example", t, self._examples("test", t), "final TEST (upper bound)")
+            for method in (self.s2.baselines if order.baselines else []):
+                from amaun.baselines.continual_lora import baseline_settings
+                settings = baseline_settings(self.cfg, method)
+                for i, t in enumerate(sequence):
+                    # Branch i trains through i frozen branches; SAPT also scores through all of them.
+                    add("P6", "train_step", t, self._training_steps(t) * (1 + i * ratio), f"{method} branch")
+                    add("P6", "stream_gen_example", t, 2 * self._examples("test", t) * (1 + i * ratio if method == "sapt" else 1),
+                        f"{method} arrival + final TEST")
+                    if method == "sapt":
+                        add("P6", "gen_example", t, int(settings.get("pseudo_samples_per_task", 0)), "SAPT pseudo-inputs")
         return items
+
+    def _branch_compute_ratio(self) -> float:
+        """Compute of one extra LoRA branch relative to the backbone's (parameters per token): what each
+        frozen branch adds to an O-LoRA / InfLoRA / SAPT step."""
+        from amaun.adapters.lora import iter_lora_modules
+        lora = sum(m.lora_A["default"].weight.numel() + m.lora_B["default"].weight.numel()
+                   for _, m in iter_lora_modules(self.peft_model))
+        return lora / max(1, int(self.backbone.frozen_parameter_count))
+
+    def _timing_probe(self) -> dict[str, Any]:
+        """Study 1's probe, re-priced for the paths Study 2 runs (code_review.md section 1): validation
+        losses on their own GPU path (Study 1's probe timed the quality probe, whose ECE runs on the CPU);
+        generation on the scoring engine (vLLM once adopted, else HF at the evaluator's batch); Phase 6
+        TEST at the stream's batch; feature extraction timed on its own code path, per call and per
+        candidate."""
+        from amaun.adapters.delta import AdapterDelta as _Delta
+        from amaun.adapters.lora import extract_delta, zero_delta_
+        from amaun.adapters.metadata import AdapterMetadata
+        from amaun.data.preprocess import IGNORE_INDEX, encode_prompt, tokenize_example
+        from amaun.data.splits import utility_guard
+        from amaun.manager.bootstrap import _validation_loss
+        probe = super()._timing_probe()
+        costs = probe["costs"]
+        factor = float(self.full.projection.get("generation_length_factor", 1.25))
+        probe_tokens = int(self.full.projection.get("probe_decode_tokens", 16))
+        batch_size = int(self.cfg.get("training.batch_size"))
+        width = max(1, int(self.stream_evaluator.generation.batch_size))
+        fresh = extract_delta(self.peft_model, adapter_id="probe-old")
+        engines = {"generation": "vllm" if self.vllm is not None else "hf", "stream_test": self.stream_test_engine,
+                   "stream_batch_size": width}
+        for task_id, task in self.tasks.items():
+            c = costs[task_id]
+            val = list(utility_guard(self.splits[task_id]).get(SplitName.VALIDATION))
+            quality = c["loss_example"]
+            c["quality_example"] = quality
+            n_loss = min(batch_size, len(val))
+            start = time.perf_counter()
+            _validation_loss(self.peft_model, fresh, task, self.splits[task_id], self.backbone.tokenizer,
+                             self.backbone.device, max_examples=n_loss, batch_size=batch_size)
+            c["loss_example"] = loss = (time.perf_counter() - start) / max(1, n_loss)
+            c["gen_example_hf"] = loss + max(0.0, c["gen_example"] - quality)
+            prompts = [encode_prompt(self.backbone.tokenizer, e.prompt, max_input_tokens=task.max_input_tokens,
+                                     truncation=task.prompt_truncation) for e in val[:64]]
+            cap = self._generation_cap(task_id)
+            k = max(2, min(probe_tokens, cap))
+            with self._eval_model(fresh) as model:
+                self._timed_generate(model, prompts[:width], 1)                       # warm-up
+                prefill = self._timed_generate(model, prompts[:width], 1)
+                per_token = max(0.0, (self._timed_generate(model, prompts[:width], k) - prefill) / (k - 1))
+            targets = [sum(1 for label in tokenize_example(
+                self.backbone.tokenizer, e, max_input_tokens=task.max_input_tokens,
+                max_target_tokens=task.max_target_tokens, prompt_truncation=task.prompt_truncation)[1]
+                if label != IGNORE_INDEX) for e in val[:64]]
+            order = sorted(range(len(prompts)), key=lambda i: (len(prompts[i]), i))
+            groups = [order[i : i + width] for i in range(0, len(order), width)] or [[]]
+            expected = sum(min(float(cap), factor * max((targets[i] for i in g), default=0)) for g in groups) / len(groups)
+            c["stream_gen_example"] = loss + (prefill + expected * per_token) / width
+            if self.vllm is not None:
+                for _ in range(2):          # the first call exports and loads the adapter
+                    result = self.vllm.evaluate(task, utility_guard(self.splits[task_id]), delta=fresh,
+                                                split=SplitName.VALIDATION, max_examples=64)
+                c["gen_example"] = result.wall_seconds / max(1, result.n_examples)
+            else:
+                c["gen_example"] = c["gen_example_hf"]
+            metadata = dict(task_name=task.task_name, task_type=task.task_type.value, dataset=str(task.hf_id),
+                            dataset_revision=task.hf_revision, model_version="probe",
+                            backbone_fingerprint=self.backbone.fingerprint, run_mode=self.cfg.run_mode.value,
+                            lora_rank=self.runner.lora_spec.r, target_modules=list(self.runner.lora_spec.target_modules),
+                            tasks_served=[task_id])
+            candidates = [AdapterEntry(delta=_Delta(layers=fresh.layers, adapter_id=f"probe-c{i}"),
+                                       metadata=AdapterMetadata(adapter_id=f"probe-c{i}", **metadata)) for i in (1, 2)]
+            self.runner.ensure_representation(task_id)
+            timings = []
+            for count in (1, 2):
+                start = time.perf_counter()
+                contexts = self.runner._build_contexts(task_id, 0, fresh, candidates=candidates[:count])
+                timings.append(time.perf_counter() - start)
+                del contexts
+            c["probe_candidate"] = max(0.0, timings[1] - timings[0])
+            c["probe_task"] = max(0.0, timings[0] - c["probe_candidate"])
+            zero_delta_(self.peft_model)
+        del fresh
+        cleanup(self.backbone.device)
+        probe["engines"] = engines
+        probe["note"] = ("probe costs on this host, each on its own path (code_review.md section 1): loss_example "
+                         "= validation loss, quality_example = quality probe, gen_example = the scoring engine, "
+                         "stream_gen_example = HF at the stream batch, probe_task/probe_candidate = feature extraction")
+        return probe
 
     # -- Phase 3: pairs with an already-fused host (FR-SD.2) ------------------------------
     def fused_host_triples(self) -> list[tuple[str, str, str]]:
@@ -284,7 +415,8 @@ class Study2(FullStudy):
         """Re-run the gate and the amaun_v2 BACKBONE rule on K draws of ``probe_examples`` SUPPORT rows
         from a fixed pool.  Probe scores come from per-example scores on the pool (one generation pass
         per adapter); gate features are recomputed on each draw.  The post-training outcome (FUSE or
-        CREATE) does not depend on the draw and is taken from the main decision."""
+        CREATE) does not depend on the draw: the main decision's, or its utilities' when it stopped
+        before step 3."""
         n, pool = self.full.probe_examples, self.s2.draw_pool
         support = len(self.splits[task_id][SplitName.SUPPORT])
         pool = min(pool, support)
@@ -298,7 +430,13 @@ class Study2(FullStudy):
                                   label=f"draws:{task_id}:temp")["per_example_primary"],
         }
         main = decided["decisions"].get("amaun_v2") or {}
-        after_training = main.get("option") if main.get("step", 0) >= 3 else criteria.CREATE
+        if main.get("step", 0) >= 3:
+            after_training = main.get("option")
+        else:   # the main decision stopped at REUSE or BACKBONE: steps 3-4 from its utilities (code review #9)
+            frozen = self.models.get(self._family("amaun_v2"))
+            after_training = criteria.post_training_step(
+                (decided.get("utilities") or {}).get(self._family("amaun_v2")),
+                frozen.thresholds.tau_u if frozen is not None else None)["option"]
         acceptability = self._acceptability_table(task_id, options, candidates)
         rows = []
         for draw in range(k):
@@ -361,9 +499,12 @@ class Study2(FullStudy):
                         continue                      # a cap rule: without a cap it is always_separate
                     name = f"{order.name}_{policy}_{self._cap_label(cap)}"
                     key = f"P6:{name}"
+                    # 3A: an uncapped stream hands each capped twin its state where that cap first binds.
+                    forks = [(f"{order.name}_{policy}_{self._cap_label(c)}", c)
+                             for c in self.s2.stream_caps if cap is None and c is not None]
                     try:
-                        runs[name] = self._unit(key, lambda p=policy, c=cap, n=name, s=sequence: run_stream(
-                            self, policy=p, cap=c, name=n, order=s))
+                        runs[name] = self._unit(key, lambda p=policy, c=cap, n=name, s=sequence, f=forks: run_stream(
+                            self, policy=p, cap=c, name=n, order=s, fork_into=f))
                     except Exception as exc:
                         self.failures.append({"phase": "P6", "unit": key, "error": f"{type(exc).__name__}: {exc}"})
                         log.exception("stream run %s failed", name)
@@ -458,17 +599,22 @@ class Study2(FullStudy):
         if frozen is None or len(entries) < 2:
             return None
         best: tuple[float, str, str, float, float] | None = None
-        for keep, merged in itertools.permutations(entries, 2):
+        # Every ordered pair (keep, merged); the merged adapter's own probes (it plays A_temp) are
+        # computed once per merged adapter, not once per pair (3A).  The minimum is order-independent.
+        for merged in entries:
+            keeps = [e for e in entries if e is not merged]
             task = merged.metadata.tasks_served[0]
             self.runner.ensure_representation(task)
-            contexts = self.runner._build_contexts(task, index, merged.delta, candidates=[keep])
-            vector = self.runner.extractor.extract(contexts[keep.adapter_id])
+            contexts = self.runner._build_contexts(task, index, merged.delta, candidates=keeps)
+            vectors = {keep.adapter_id: self.runner.extractor.extract(contexts[keep.adapter_id]) for keep in keeps}
             del contexts
-            h = predicted_heads(frozen, {keep.adapter_id: vector}, run_mode=self.cfg.run_mode.value)[keep.adapter_id]
-            loss = criteria.predicted_degradation(h["primary_score"], h["forgetting"])
-            item = (loss, keep.adapter_id, merged.adapter_id, h["primary_score"], h["forgetting"])
-            if best is None or item[:3] < best[:3]:
-                best = item
+            heads = predicted_heads(frozen, vectors, run_mode=self.cfg.run_mode.value)
+            for keep in keeps:
+                h = heads[keep.adapter_id]
+                loss = criteria.predicted_degradation(h["primary_score"], h["forgetting"])
+                item = (loss, keep.adapter_id, merged.adapter_id, h["primary_score"], h["forgetting"])
+                if best is None or item[:3] < best[:3]:
+                    best = item
         cleanup(self.backbone.device)
         return None if best is None else best[1:]
 
@@ -488,35 +634,48 @@ class Study2(FullStudy):
         def relative(post: float, pre: float) -> float:
             return criteria.relative_score(post, pre)
 
+        built: dict[str, tuple[AdapterDelta, dict[str, Any]]] = {}
         new_alone = val(own_delta, task_id, f"cval:{name}:{task_id}:temp")
         measured: dict[str, dict[str, float]] = {
             criteria.BACKBONE: {task_id: relative(val(None, task_id, f"cval:{name}:{task_id}:backbone"), new_alone)}}
         for host in hosts:
             entry = by_id[host]
-            fused, _ = self._fuse_with(self.selected, entry, own_delta, task_id, f"cval-{name}-{index:02d}-{host}")
+            fused, record = self._fuse_with(self.selected, entry, own_delta, task_id, f"cval-{name}-{index:02d}-{host}")
             scores = {task_id: relative(val(fused, task_id, f"cval:{name}:{host}:{task_id}"), new_alone)}
             for t in entry.metadata.tasks_served:
                 scores[t] = relative(val(fused, t, f"cval:{name}:{host}:{t}"), val(entry.delta, t, f"cval:{name}:{host}:{t}:pre"))
             measured[f"FUSE:{host}"] = scores
+            built[f"FUSE:{host}"] = (fused, record)
             del fused
             cleanup(self.backbone.device)
-        pairs = sorted(itertools.combinations(entries, 2), key=lambda p: (
-            _squared_distance(p[0].metadata.task_embedding, p[1].metadata.task_embedding) or float("inf"),
-            p[0].adapter_id, p[1].adapter_id))[:k]
+        pairs = sorted(itertools.combinations(entries, 2),
+                       key=lambda p: (pair_distance(p[0], p[1]), p[0].adapter_id, p[1].adapter_id))[:k]
         for keep, merged in pairs:
-            fused, _ = self._fuse_with(self.selected, keep, merged.delta, merged.metadata.tasks_served[0],
-                                       f"cval-{name}-{index:02d}-{keep.adapter_id}+{merged.adapter_id}")
+            fused, record = self._fuse_with(self.selected, keep, merged.delta, merged.metadata.tasks_served[0],
+                                            f"cval-{name}-{index:02d}-{keep.adapter_id}+{merged.adapter_id}")
             scores = {task_id: 1.0}
             for source in (keep, merged):
                 for t in source.metadata.tasks_served:
                     scores[t] = relative(val(fused, t, f"cval:{name}:{keep.adapter_id}+{merged.adapter_id}:{t}"),
                                          val(source.delta, t, f"cval:{name}:{source.adapter_id}:{t}:pre"))
             measured[f"{criteria.COMPRESS}:{keep.adapter_id}+{merged.adapter_id}"] = scores
+            built[f"{criteria.COMPRESS}:{keep.adapter_id}+{merged.adapter_id}"] = (fused, record)
             del fused
             cleanup(self.backbone.device)
         choice = criteria.validation_rule_choice(measured)
+        chosen = built.get(choice["option"])
+        del built
+        # 3A: the stream executes the very adapter measured here (``prebuilt``, never checkpointed).
         return {"option": choice["option"], "reason": choice["reason"], "measured": measured,
-                "min_relative_score": choice.get("min_relative_score")}
+                "min_relative_score": choice.get("min_relative_score"),
+                **({"prebuilt": {"option": choice["option"], "delta": chosen[0], "fusion": chosen[1]}} if chosen else {})}
+
+
+def pair_distance(a: AdapterEntry, b: AdapterEntry) -> float:
+    """Task-embedding distance of a stored pair for compress_val; a missing embedding sorts last, and an
+    exact 0.0 is the closest pair, not a missing one (code review #6)."""
+    d = _squared_distance(a.metadata.task_embedding, b.metadata.task_embedding)
+    return float("inf") if d is None else d
 
 
 def _vector(payload: Mapping[str, Any]):

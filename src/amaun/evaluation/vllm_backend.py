@@ -46,12 +46,21 @@ log = get_logger("evaluation.vllm")
 
 def export_peft(delta: AdapterDelta, directory: Path, *, target_modules: Sequence[str], base_model: str) -> Path:
     """Write ``delta`` as a standard PEFT LoRA adapter (``lora_alpha = r``, so PEFT's scaling is 1 and
-    the delta's own scaling is folded into B).  Keys follow PEFT: ``base_model.model.<module>.lora_A.weight``."""
+    the delta's own scaling is folded into B).  Keys follow PEFT: ``base_model.model.<module>.lora_A.weight``.
+
+    ``target_modules`` in the config lists the exact module paths the delta adapts, so a multimodal
+    backbone's vision or audio tower (whose projections share the short names) gets no LoRA layer
+    when PEFT reloads the adapter (code review #4).  vLLM reads the modules from the weight file.
+    ``target_modules`` (the LoRA spec's short names) checks that every exported module is one of them."""
     from safetensors.torch import save_file
 
     ranks = {layer.rank for layer in delta.layers.values()}
     if len(ranks) != 1:
         raise EvaluationError(f"vLLM needs one LoRA rank per adapter; {delta.adapter_id} has ranks {sorted(ranks)}")
+    names = set(target_modules)
+    stray = sorted(key for key in delta.layers if key.rsplit(".", 1)[-1] not in names)
+    if stray:
+        raise EvaluationError(f"{delta.adapter_id} adapts modules outside the LoRA spec's targets: {stray[:3]}")
     rank = ranks.pop()
     directory.mkdir(parents=True, exist_ok=True)
     tensors = {}
@@ -61,7 +70,7 @@ def export_peft(delta: AdapterDelta, directory: Path, *, target_modules: Sequenc
     save_file(tensors, str(directory / "adapter_model.safetensors"))
     config = {"peft_type": "LORA", "task_type": "CAUSAL_LM", "r": rank, "lora_alpha": rank, "lora_dropout": 0.0,
               "bias": "none", "fan_in_fan_out": False, "use_rslora": False, "use_dora": False,
-              "target_modules": sorted(set(target_modules)), "base_model_name_or_path": base_model,
+              "target_modules": sorted(delta.layers), "base_model_name_or_path": base_model,
               "inference_mode": True}
     (directory / "adapter_config.json").write_text(json.dumps(config, indent=2))
     return directory
@@ -234,18 +243,23 @@ def discordant(first: EvaluationResult, second: EvaluationResult) -> dict[str, A
 
 @dataclass(frozen=True)
 class NoiseRule:
-    """D-032's pass rule for one (task, adapter) row of the C6 validation."""
+    """D-032's pass rule for one (task, adapter) row of the C6 validation (amended 2026-12-18).
+
+    Identical predictions are reported but not judged: one flipped near-tie changes a long greedy
+    output from there on, so text identity measures bf16 summation order, not scoring agreement
+    (HF batch 1 vs batch 8 gives the same summary only about half the time)."""
 
     reference_batch_size: int = 1
-    identical_margin: float = 0.05
     score_margin: float = 0.01
     sign_test_alpha: float = 0.05
 
     @classmethod
     def from_config(cls, section: Mapping[str, Any] | None) -> "NoiseRule":
         section = section or {}
+        if "identical_margin" in section:
+            raise ValueError("evaluation.vllm.validation.identical_margin was removed from D-032's rule "
+                             "on 2026-12-18: identical predictions are reported, not judged")
         return cls(reference_batch_size=int(section.get("reference_batch_size", 1)),
-                   identical_margin=float(section.get("identical_margin", 0.05)),
                    score_margin=float(section.get("score_margin", 0.01)),
                    sign_test_alpha=float(section.get("sign_test_alpha", 0.05)))
 
@@ -255,11 +269,9 @@ def noise_referenced_failures(row: Mapping[str, Any], reference: Mapping[str, An
 
     ``row`` is :func:`compare` (HF at the registered batch size vs vLLM) plus ``discordant``;
     ``reference`` is :func:`compare` of HF at that batch size vs HF at ``rule.reference_batch_size``
-    on the backbone, same task and examples: the HF path's own noise floor."""
+    on the backbone, same task and examples: the HF path's own noise floor.  ``identical_predictions``
+    is not judged (D-032, amended 2026-12-18)."""
     failures = []
-    floor = (reference["identical_predictions"] or 0.0) - rule.identical_margin
-    if (row["identical_predictions"] or 0.0) < floor - 1e-9:
-        failures.append(f"identical {row['identical_predictions']:.3f} < {floor:.3f}")
     limit = reference["abs_score_diff"] + rule.score_margin
     if row["abs_score_diff"] > limit + 1e-9:
         failures.append(f"score diff {row['abs_score_diff']:.4f} > {limit:.4f}")

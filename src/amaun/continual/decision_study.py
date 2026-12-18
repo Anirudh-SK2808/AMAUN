@@ -52,6 +52,7 @@ from amaun.config import ResolvedConfig, RunMode
 from amaun.continual.runner import ContinualRunner
 from amaun.data.loaders import BatchPlan, GuardedLoader
 from amaun.data.preprocess import IGNORE_INDEX, collate, tokenize_example
+from amaun.training.checkpointing import embedding_hook_ids, remove_new_embedding_hooks
 from amaun.training.output_loss import lm_loss
 from amaun.data.registry import TaskSpec
 from amaun.data.splits import Example, SplitName, TaskSplits, evaluator_guard, trainer_guard, utility_guard
@@ -453,6 +454,10 @@ class DecisionStudy:
         (Study 1's paths are unchanged); Study 2 follows ``training.output_loss_chunk`` (D-034)."""
         return None
 
+    def _extra_preflight_checks(self) -> tuple[str, ...]:
+        """Preflight checks beyond Study 1's three.  None here; Study 2 adds the feature probes."""
+        return ()
+
     def preflight(self) -> dict[str, Any]:
         """Worst-case memory at the configured batch size; report, never adjust.
 
@@ -479,6 +484,8 @@ class DecisionStudy:
             "fusion_step": (f"fusion is not checkpointed and has no accumulation: {halve} would fit it, but "
                             "also halves the examples each fusion step sees"),
             "generation": "generation runs one example at a time; reduce the task's max_input_tokens",
+            "probe_step": ("set training.gradient_checkpointing and training.output_loss_chunk (the gradient "
+                           "probe follows them in Study 2), or reduce features.gradient.reference_batch_size"),
         }
         fresh = extract_delta(self.peft_model, adapter_id="preflight-old")
         other = AdapterDelta(layers=fresh.layers, adapter_id="preflight-new")
@@ -501,6 +508,7 @@ class DecisionStudy:
                 if check == "train_step":
                     batch = batch_of(longest).to(device)
                     self.peft_model.train()
+                    hooks_before = embedding_hook_ids(self.backbone.model)
                     if checkpointing:   # the same calls as train_adapter, so this measures training
                         self.peft_model.gradient_checkpointing_enable()
                         if hasattr(self.peft_model, "enable_input_require_grads"):
@@ -512,7 +520,22 @@ class DecisionStudy:
                     finally:
                         if checkpointing and hasattr(self.backbone.model, "gradient_checkpointing_disable"):
                             self.backbone.model.gradient_checkpointing_disable()
+                        remove_new_embedding_hooks(self.backbone.model, hooks_before)
                     self.peft_model.zero_grad(set_to_none=True)
+                    self.peft_model.eval()
+                    return int(batch.input_ids.shape[1])
+                if check == "probe_step":
+                    # Feature extraction's gradient probe at the reference batch size and its divergence
+                    # probe (two forwards keeping every hidden state), on the longest examples.
+                    from amaun.features.extractor import probe_gradients, probe_semantic_divergence
+                    size = int(self.cfg.section("features").get("gradient", {}).get("reference_batch_size", 4))
+                    batch = batch_of(longest[:size])
+                    probe_gradients(self.peft_model, fresh, batch, device,
+                                    gradient_checkpointing=self.runner.probe_checkpointing,
+                                    loss_chunk=self.runner.probe_loss_chunk)
+                    self.peft_model.zero_grad(set_to_none=True)
+                    probe_semantic_divergence(self.peft_model, fresh, other, [batch_of(longest[:2])], device)
+                    zero_delta_(self.peft_model)
                     self.peft_model.eval()
                     return int(batch.input_ids.shape[1])
                 if check == "fusion_step":
@@ -535,7 +558,7 @@ class DecisionStudy:
                     max_target_tokens=task.max_target_tokens, prompt_truncation=task.prompt_truncation)
                 return sum(1 for label in labels if label == IGNORE_INDEX)
 
-            for check in ("train_step", "fusion_step", "generation"):
+            for check in ("train_step", "fusion_step", "generation", *self._extra_preflight_checks()):
                 if device == "cuda":
                     torch.cuda.reset_peak_memory_stats()
                 failed = False

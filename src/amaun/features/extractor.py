@@ -240,21 +240,30 @@ def probe_gradients(
     delta: AdapterDelta,
     batch: TokenizedBatch,
     device: str,
+    *,
+    gradient_checkpointing: bool = False,
+    loss_chunk: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Gradient of the task loss w.r.t. the installed adapter's parameters.
 
     Uses the fixed reference minibatch (idea.md S4.3).  The *same* batch is passed for both
     adapters of a pair by the caller, which is what makes alignment comparable.
+    ``gradient_checkpointing`` and ``loss_chunk`` apply D-034's memory rule (Study 2): without
+    them a batch-8 backward on Gemma 4 or Ministral 3 needs about 100 GiB.  Off, the computation
+    is the original one.
     """
     from amaun.adapters.lora import iter_lora_modules
+    from amaun.training.checkpointing import checkpointing
+    from amaun.training.output_loss import lm_loss
 
     load_delta_into(model, delta)
     model.train()
     model.zero_grad(set_to_none=True)
     moved = batch.to(device)
-    logits = model(input_ids=moved.input_ids, attention_mask=moved.attention_mask).logits
-    loss = masked_cross_entropy(logits, moved.labels)
-    loss.backward()
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    with checkpointing(base, gradient_checkpointing):
+        loss = lm_loss(base, moved, chunk=loss_chunk, call=model)
+        loss.backward()
 
     gradients: dict[str, torch.Tensor] = {}
     for key, module in iter_lora_modules(model):

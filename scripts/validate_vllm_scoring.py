@@ -5,10 +5,12 @@ For each task, the backbone and each given adapter are scored on the same VALIDA
 both paths, and the backbone once more on the HF path at ``reference_batch_size`` (1): how far the HF
 path moves under a change that should not matter.  A row passes when vLLM is no further from HF than
 that (D-032, ``evaluation.vllm.validation``; :func:`amaun.evaluation.vllm_backend.noise_referenced_failures`):
-identical predictions at most ``identical_margin`` below the reference's, |score difference| at most
-the reference's plus ``score_margin``, and for a 0/1 metric no one-sided flips (exact sign test
-p >= ``sign_test_alpha``).  Exit code 0 only if every row passes -- the condition for setting
-``evaluation.backend: vllm`` in a registered run.
+|score difference| at most the reference's plus ``score_margin``, and for a 0/1 metric no one-sided
+flips (exact sign test p >= ``sign_test_alpha``).  Identical predictions are reported next to the
+reference's but not judged (D-032, amended 2026-12-18: a long greedy output differs from its first
+flipped near-tie on, on either engine).  Exit code 0 only if every row passes -- the condition for
+setting ``evaluation.backend: vllm`` in a registered run.  ``--resume`` with every pass kept re-judges
+a report under the current rule without generating anything.
 
     scripts/vllm_server.sh Qwen/Qwen2.5-1.5B-Instruct <revision> 8100 0.3 &
     .venv/bin/python scripts/validate_vllm_scoring.py --config configs/experiments/study2.yaml \
@@ -230,7 +232,7 @@ def main() -> int:
                 f" flips={row['discordant']['first_only']}:{row['discordant']['second_only']}"
                 f" p={row['discordant']['sign_test_p']:.2f}")
             print(f"{task_id:<10} {row['adapter_id']:<22} n={n} identical={row['identical_predictions']:.3f} "
-                  f"(floor {floor['identical_predictions']:.3f}) diff={row['abs_score_diff']:.4f} "
+                  f"(HF b{rule.reference_batch_size} {floor['identical_predictions']:.3f}) diff={row['abs_score_diff']:.4f} "
                   f"(floor {floor['abs_score_diff']:.4f}){split}{effect} speedup={row['speedup'] or 0:.1f}x "
                   f"{'PASS' if row['pass'] else 'FAIL: ' + '; '.join(failures)}", flush=True)
             write(rows)

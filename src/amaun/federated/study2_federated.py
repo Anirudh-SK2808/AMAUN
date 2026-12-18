@@ -74,14 +74,15 @@ def factor_fedavg(entries: Sequence[AdapterEntry], weights: Sequence[float], ada
 
 
 @contextlib.contextmanager
-def _client_data(study: Any, task_id: str, view: TaskSplits):
-    """Inside this block every read of ``task_id``'s splits (fusion CE batches included) is the client's."""
-    original = study.splits[task_id]
-    study.splits[task_id] = view
+def _client_data(study: Any, views: Mapping[str, TaskSplits]):
+    """Inside this block every read of these tasks' splits is the client's: fusion's CE batches and its
+    KD retention rows (TRAIN) come from the client's own shards (code review #10)."""
+    originals = {task_id: study.splits[task_id] for task_id in views}
+    study.splits.update(views)
     try:
         yield
     finally:
-        study.splits[task_id] = original
+        study.splits.update(originals)
 
 
 def run_setting(study: Any, *, n_clients: int, alpha: float, arm: str, tasks: Sequence[str],
@@ -157,7 +158,11 @@ def run_setting(study: Any, *, n_clients: int, alpha: float, arm: str, tasks: Se
             else:   # FUSE, with the client's own rows for the CE term
                 old = next(e for e in entries if e.adapter_id == target)
                 fused_id = f"{name}-{cid}-fused-{step:02d}-{task_id}"[:150]
-                with _client_data(study, task_id, view):
+                # The CE term on the new task and KD on the host's tasks, all from this client's shards
+                # (a task the client holds no rows of contributes none).
+                own = {t: views.get((cid, t)) or client_view(study.splits[t], [])
+                       for t in dict.fromkeys([task_id, *old.metadata.tasks_served])}
+                with _client_data(study, own):
                     fused, _ = study._fuse_with(study.selected, old, delta, task_id, fused_id)
                 metadata = dataclasses.replace(old.metadata, adapter_id=fused_id,
                                                tasks_served=list(old.metadata.tasks_served) + [task_id],
@@ -212,16 +217,23 @@ def _round(study: Any, server: FederatedServer, clients: Sequence[Any], repos: d
     upload = sum(build_payload(client_id=u.client_id, delta=u.entry.delta, metadata=u.entry.metadata).size_bytes()
                  for u in updates)
     groups = group_updates(updates, config=server.config["compatibility"])
+    averaged = [g for g in groups if len(g.updates) >= 2]
+    gated: list[Any] = []
+    if arm == "gated" and averaged:
+        # One server round per round index (code review #10): the server regroups these updates into
+        # the same groups, in the same order (grouping is per update and sorted).
+        results, _ = server.run_round(index, [u for g in averaged for u in g.updates],
+                                      target_rank=study.runner.lora_spec.r)
+        if [r.group_key for r in results] != [g.key for g in averaged]:
+            raise FederatedError(f"round {index}: the server grouped the updates differently")
+        gated = [r.aggregated.delta for r in results]
     replaced, download = 0, 0
-    for group in groups:
-        if len(group.updates) < 2:
-            continue
+    for position_in_round, group in enumerate(averaged):
         total = sum(u.n_examples for u in group.updates)
         weights = [u.n_examples / total for u in group.updates]
         aggregated_id = f"{name}-global-r{index}-{group.key.replace('|', '_')}"[:150]
         if arm == "gated":
-            results, _ = server.run_round(index, group.updates, target_rank=study.runner.lora_spec.r)
-            new_delta = results[0].aggregated.delta
+            new_delta = gated[position_in_round]
         else:
             new_delta = factor_fedavg([u.entry for u in group.updates], weights, aggregated_id)
         for update in group.updates:

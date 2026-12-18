@@ -958,7 +958,8 @@ shared development sets; fusion's CE term reads the client's rows only.
 checkpointing, generation batch 8 on the HF path. vLLM 0.35.0 in its own environment; adopted per
 backbone only if `scripts/validate_vllm_scoring.py` passes. The rule first written here (|score
 difference| ≤ 0.01 and ≥ 95 % identical predictions on 100 VALIDATION examples per (task, adapter))
-was replaced on 2026-12-16 by the noise-referenced rule below, before any Study 2 run.
+was replaced on 2026-12-16 by the noise-referenced rule below, before any Study 2 run, and amended on
+2026-12-18 (identical text reported, not judged; below).
 
 **Decoding on both paths (C6, added 2026-12-16).** Generation stops on the tokenizer's EOS followed by
 every EOS id in the checkpoint's `generation_config` (`amaun.models.generation.stop_token_ids`). Gemma 4
@@ -1006,6 +1007,28 @@ the test VM (2026-12-17; backbone + synthetic r16/r32 on sentiment, qa, sum, gsm
 0.013, 0.007 against a floor of 0.023 + 0.01, flips 10:4, 11:15, 9:11 (no common direction); the
 closest row is sum r16 (35 % identical against a floor of 34 %). The backbone rows reuse the passes of
 the noise-floor measurement.
+
+**Amended by the authors (2026-12-18; after the Gemma 4 E4B and Ministral 3 8B validations, before any
+Study 2 run or TEST read): identical predictions are reported, not judged.** On the test VM's H100
+(real checkpoints, the same tasks, adapters and example counts as Qwen's) Gemma failed 4 of 12 rows
+and Ministral 6 of 12, each on the identical-text criterion alone; every row met the score criterion,
+the sign test and the adapter check. Greedy decoding repeats exactly on one engine at one batch size,
+but bf16 summation order differs between engines and batch sizes, so a near-tied token flips and a
+long output differs from there on: HF batch 1 against batch 8 gives the same summary for only 52 %
+(Gemma) and 50 % (Ministral) of the articles, and vLLM's 31–38 % comes with scores at most 0.003 from
+HF's. Text identity measures that arithmetic order, not whether the two paths score alike, which is
+what the study reports; the score criterion and the sign test carry the rule's purpose (catching a
+systematic departure, as the repetition-penalty and stop-token faults were). A row now passes when
+|score(vLLM) − score(HF b8)| ≤ |score(HF b1) − score(HF b8)| + 0.01 and, for 0/1 metrics, the exact
+sign test gives p ≥ 0.05; each adapter must still change some HF prediction on some task. Under it
+Qwen2.5-1.5B passes 12/12 (it passed the stricter rule), Gemma 12/12 and Ministral 12/12 (re-judged
+by `validate_vllm_scoring.py --resume` from the kept passes, nothing regenerated). Two gsm8k rows sit
+exactly on the score limit at n = 300 (Gemma r32: 4/300 against 1/300 + 0.01; Ministral r16: 6/300
+against 3/300 + 0.01), with no direction (sign test p = 0.34 and 0.24). Sentiment scores 0.0 on every
+row of both: untrained outputs are not the bare label ("Sentiment: **Positive", "The sentiment of
+this"), so the score check says nothing there, and the texts are 99–100 % identical. The condition
+for `evaluation.backend: vllm` is met on all three backbones; the switch waits for the launcher to
+give each run its own server (one per GPU slot, the run's backbone).
 
 **One engine per comparison: the stream's TEST scores stay on HF (C6, adopted 2026-12-16).** An
 engine offset cancels between arms only if every arm is scored by the same engine. SAPT mixes its
@@ -1247,6 +1270,84 @@ registration and applies the threshold above; `amaun.training.checkpointing` and
 
 ---
 
+## D-035 — Code review fixes before launch (code_review.md)
+
+**Status:** `RESOLVED` 2026-12-18 — the authors approved fixing sections 1 and 2 of `code_review.md`
+(an external review of commit `2f435d6`, saved untracked in the repository root) and its 3A caching
+items, and left three things open (below). Every claim was checked against the code first; this
+entry records what was found and changed. No Study 2 run or TEST read had happened.
+
+**Would have broken the run.**
+- **#3 Gradient probe memory.** `probe_gradients` (feature extraction, every candidate from Phase 3
+  on) ran a batch-8 backward with no checkpointing and full logits: about 99 GiB on Gemma 4 and
+  97 GiB on Ministral 3, past an 80 GB H100 before the vLLM server. It now takes D-034's memory rule
+  (Study 2 only: `runner.probe_checkpointing`, `runner.probe_loss_chunk`; Study 1's probes
+  unchanged), and the preflight gains a `probe_step` check (gradient probe at the reference batch,
+  divergence probe), Study 2 only.
+- **#1 Re-compression crash.** A compressed adapter's id contained `+`, so a later
+  `COMPRESS:keep+merged` naming it failed in `target.split("+")` (Phase 6 at the cap, `compress_val`
+  and `amaun_v2`). Compressed ids are now `stream-<name>-compressed-<step>`, and targets are parsed
+  against the stored ids.
+- **Section 1, projection.** Phase 0 aborts a run projected over the 240 h cap. Study 2's probe now
+  prices each kind of work on the path it runs: validation losses on their GPU path (the inherited
+  probe timed the quality probe, whose ECE runs on the CPU), generation on the scoring engine (vLLM
+  once adopted; it always timed HF at batch 8), Phase 6 TEST on HF at the stream batch,
+  feature extraction timed through `_build_contexts` per call and per candidate (it was charged
+  twice the temporary adapter's probes per candidate), and each fusion's one-off set-up. The
+  workload drops `amaun`'s phantom cap fusions and VALIDATION (its cap fallback is BACKBONE), prices
+  `amaun_v2`'s cap as stored-pair predictions plus one merge, `compress_val` as 2k fusions with
+  its VALIDATION, at most one merge per arrival as an upper bound, final TEST, and the baselines'
+  extra branches (each frozen branch adds its LoRA compute; SAPT also scores through all of them,
+  plus its pseudo-inputs). Study 1's projection is numerically unchanged (its probe prices
+  `quality_example` with the same measurement as `loss_example`). Study 2 has no reference run, so
+  the review's L4-priced 380 h figure is not what Phase 0 computes on the run host.
+
+**Methodology (would have biased results).**
+- **#5** The both-roles holdout (C5) checked only a host's first task; a fused host serving the
+  held-out task second stayed in training. Supervision examples now carry every host task.
+- **#2** Stream adapters were rebuilt from their base task's metadata, so a fused or compressed one
+  showed merge count 0 while the utility model was trained on fused hosts with 1. The stream now
+  carries merge counts as the repository does (fuse +1, compress i + j + 1). Use counts stay as in
+  training (zero), where the model saw no other value.
+- **#7 (baselines)** The continual-LoRA baselines measured longform's forgetting as a plain ratio;
+  AMAUN's streams use D-027's gain retention. Both now use `stream_forgetting`.
+- **#9** Gate draws labelled CREATE every draw that passed step 2 when the main decision had stopped
+  at REUSE or BACKBONE; they now take steps 3–4 from that decision's utilities
+  (`criteria.post_training_step`, shared with `amaun_v2_order`).
+- **#10** A federated client's fusion read its old tasks' KD rows (TRAIN) from the global split,
+  other clients' shards included; every task's rows now come from the client's shards. The gated arm
+  ran one server round per group under one index; it now runs one round per index.
+
+**Smaller.** #4 the PEFT export lists the exact adapted module paths (PEFT no longer adds LoRA to
+vision-tower modules on reload; vLLM reads modules from the weight file); #6 an exact 0.0 task
+distance sorts as the closest pair; #11 an actual run needs `--backbone`; #12 every checkpointed
+loop left transformers' input-gradient hooks on the embedding (worse than reported: one per
+fusion, branch, probe and training), now removed on exit; #13 the measurement cache saves at most
+once a minute (units and phases still save at once).
+
+**3A caching (same results).** A capped stream starts from its uncapped twin's state at the first
+step its cap binds (before it the decisions are the same); verified on the dummy Study 2: all 16
+Phase 6 streams identical with and without it, the capped ones skipping 3–6 steps. Stored-pair
+predictions (Eq. 17) compute the merged adapter's own probes once per step, not once per pair.
+`compress_val` executes the adapter it measured on VALIDATION instead of fusing it again. (The
+gradient probe runs in train mode, so its dropout draws depend on the call order, as before.)
+
+**Not changed, open for the authors.** #7 for Phases 3 and 5 and the federated phase (longform's
+forgetting is a plain ratio there, inherited from Study 1; D-027 covered the stream); #8 the
+divergence feature uses the first 2 probe examples (inherited; more costs compute); section 3B's
+config cuts, to be decided on day one from the real projection (the two that keep every review
+point: `compress_val` on the random order only, federated with 4 clients only). #6's single CE task
+and pair direction are D-032's registered design.
+
+**Code and tests.** `sequential_stream.py` (ids, merge counts, fork, `stream_forgetting`, reuse),
+`study2.py` (probe rule, preflight check, gate draws, Eq. 17, compress_val, projection),
+`study_criteria.py`, `features/extractor.py`, `runner.py`, `utility_cv.py`, `targets.py`,
+`study2_federated.py`, `vllm_backend.py`, `checkpointing.py`, `lora_trainer.py`, `study_state.py`,
+`time_projection.py`, the two Study 2 run scripts. Tests: `tests/test_code_review_fixes.py` (24),
+`tests/test_vllm_export.py` (reload adapts exactly the exported modules).
+
+---
+
 ## Summary
 
 | ID | Topic | Status | Blocks |
@@ -1282,6 +1383,7 @@ registration and applies the threshold above; `amaun.training.checkpointing` and
 | D-029 | revised utility models (small NN / ridge, nested CV, constant features dropped); `amaun_v0` kept | RESOLVED 2026-10-24 | — |
 | D-030 | ablations A1 / A3 / A6 / A7 / A8 / A12 of the finished run, against its measurements | RESOLVED 2026-10-26 | — |
 | D-031 | Study 2 scope for the RINENG revision (3 backbones × 3 seeds, 24 tasks, baselines, federated, speed-up, fallback) | RESOLVED 2026-12-17 (D-032 registered) | — |
-| D-032 | Study 2 design as implemented: task pool, criteria, amaun_v2, cap-aware rule, gate, CV, streams, baselines, federated, scoring path | RESOLVED 2026-12-17 (reviewed by the authors) | — |
+| D-032 | Study 2 design as implemented: task pool, criteria, amaun_v2, cap-aware rule, gate, CV, streams, baselines, federated, scoring path | RESOLVED 2026-12-17 (reviewed by the authors; vLLM rule amended 2026-12-18: identical text not judged) | — |
 | D-033 | Study 2 reporting protocol: which runs count, seed aggregates, paired (task, seed) bootstrap, primary `amaun_v2` vs `always_separate` with TOST δ = 0.02 | RESOLVED 2026-12-17 (approved by the authors; rule 4 amended by D-034) | — |
 | D-034 | Study 2 reduced to the review's points: seeds per backbone (Qwen 3, Gemma and Ministral 1), adversarial orders on Qwen only, baselines on the random order, 4 stream policies, K = 10, federated seed 1234; memory rule: gradient checkpointing and the output loss in chunks | RESOLVED 2026-12-17 (decided by the authors; memory rule's second part 2026-12-18) | — |
+| D-035 | Code review fixes before launch: gradient-probe memory, re-compression crash, projection priced per path, both-roles holdout, stream merge counts, baselines' longform forgetting, gate draws, federated shards; 3A caching | RESOLVED 2026-12-18 (approved by the authors; #7 for P3/P5/federated, #8 and 3B open) | — |

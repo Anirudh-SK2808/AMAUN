@@ -12,6 +12,12 @@ Unit costs per task and kind (seconds):
 - ``loss_example``    one teacher-forced example (validation losses, probes)
 - ``fusion_step``     one fusion (+ KD) step
 - ``probe_candidate`` feature extraction for one (task, candidate) pair
+- ``quality_example`` one example of the quality probe (loss + confidence/ECE on the CPU): gate features
+- ``stream_gen_example`` one Phase 6 TEST example on the stream's engine (HF at its own batch size)
+- ``probe_task``      the temporary adapter's own probes, once per feature extraction call
+- ``fusion_setup``    one fusion's one-off set-up (teacher capture, build, collapse, teardown)
+Study 1's probe prices ``quality_example`` as ``loss_example`` (one measurement, as before);
+Study 2's prices each on its own path (code_review.md section 1).
 
 Two sources, both reported: run 1's measured timings, scaled to this run's per-task generation
 caps; and a timing probe on this host (preflight).  The budget check uses, per (task, kind), the
@@ -26,7 +32,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-KINDS = ("train_step", "gen_example", "loss_example", "fusion_step", "probe_candidate")
+KINDS = ("train_step", "gen_example", "loss_example", "fusion_step", "probe_candidate",
+         "quality_example", "stream_gen_example", "probe_task", "fusion_setup")
 
 
 @dataclass(frozen=True)

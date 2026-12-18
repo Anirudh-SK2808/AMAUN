@@ -50,7 +50,15 @@ def test_peft_export_reproduces_the_installed_delta(name, tmp_path):
 
     path = export_peft(delta, tmp_path / "adapter", target_modules=spec.target_modules, base_model="dummy")
     fresh = _load(cfg).model                       # the same deterministic tiny model, no LoRA
-    loaded = PeftModel.from_pretrained(fresh, str(path))
+    import warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loaded = PeftModel.from_pretrained(fresh, str(path))
+    assert not [w for w in caught if "missing adapter keys" in str(w.message)]
+    # Exactly the exported modules are adapted: no vision or audio tower module (code review #4).
+    adapted = {n.removeprefix("base_model.model.") for n, m in loaded.named_modules() if hasattr(m, "lora_A")
+               and "default" in getattr(m, "lora_A", {})}
+    assert adapted == set(delta.layers)
     loaded.eval()
     got = loaded(input_ids=ids).logits
     assert torch.allclose(got, expected, atol=1e-4, rtol=1e-4)
@@ -144,7 +152,6 @@ def test_the_measured_qwen_rows_pass_and_departures_beyond_the_noise_floor_fail(
     row = {"identical_predictions": 0.417, "abs_score_diff": 0.020,
            "discordant": {"first_only": 10, "second_only": 4, "sign_test_p": sign_test_p(4, 14)}}
     assert noise_referenced_failures(row, floor, rule) == []
-    assert noise_referenced_failures({**row, "identical_predictions": 0.35}, floor, rule)
     assert noise_referenced_failures({**row, "abs_score_diff": 0.04}, floor, rule)       # n = 100's 0.04
     one_sided = {**row, "discordant": {"first_only": 12, "second_only": 2, "sign_test_p": sign_test_p(2, 14)}}
     assert "sign test" in noise_referenced_failures(one_sided, floor, rule)[0]
@@ -153,10 +160,27 @@ def test_the_measured_qwen_rows_pass_and_departures_beyond_the_noise_floor_fail(
     assert noise_referenced_failures(exact, {"identical_predictions": 1.0, "abs_score_diff": 0.0}, rule) == []
 
 
+def test_identical_text_is_reported_not_judged():
+    """D-032 amended 2026-12-18: Gemma 4's sum backbone row (31 % identical against HF b1's 52 %,
+    scores 0.0002 apart) and Ministral's gsm8k r16 row (6/300 on a 3/300 + 0.01 limit) pass."""
+    rule = NoiseRule()
+    gemma_sum = {"identical_predictions": 0.31, "abs_score_diff": 0.0002, "discordant": None}
+    assert noise_referenced_failures(gemma_sum, {"identical_predictions": 0.52, "abs_score_diff": 0.0032},
+                                     rule) == []
+    ministral_gsm8k = {"identical_predictions": 0.54, "abs_score_diff": abs(0.46 - 0.48),
+                       "discordant": {"first_only": 12, "second_only": 6, "sign_test_p": sign_test_p(6, 18)}}
+    assert noise_referenced_failures(ministral_gsm8k, {"identical_predictions": 0.633, "abs_score_diff": 3 / 300},
+                                     rule) == []
+    assert noise_referenced_failures({**ministral_gsm8k, "abs_score_diff": 7 / 300},
+                                     {"identical_predictions": 0.633, "abs_score_diff": 3 / 300}, rule)
+    with pytest.raises(ValueError, match="identical_margin"):
+        NoiseRule.from_config({"identical_margin": 0.05})
+
+
 def test_noise_rule_reads_the_registered_config():
     cfg = load_config(ROOT / "configs" / "experiments" / "study2.yaml", config_root=ROOT / "configs")
     section = cfg["evaluation"]["vllm"]["validation"]
-    assert NoiseRule.from_config(section) == NoiseRule(1, 0.05, 0.01, 0.05)
+    assert NoiseRule.from_config(section) == NoiseRule(1, 0.01, 0.05)
     assert section["n_for"] == {"gsm8k": 300}
     assert cfg["evaluation"]["stream_test_backend"] == "hf"
     assert cfg["evaluation"]["stream_test_batch_size"] == 32
@@ -178,7 +202,8 @@ class _MeasureStub:
         self.vllm, self.calls, self.store = vllm, [], {}
         self.final_evaluator = SimpleNamespace(generation=SimpleNamespace(batch_size=8))
         self.stream_evaluator = SimpleNamespace(generation=SimpleNamespace(batch_size=stream_batch))
-        self.ckpt = SimpleNamespace(cache=lambda name: self.store, save=lambda elapsed: None)
+        self.ckpt = SimpleNamespace(cache=lambda name: self.store, save=lambda elapsed: None,
+                                    save_soon=lambda elapsed: None)
         self.tasks = {"t": SimpleNamespace(primary_score="exact_match")}
         self.splits = {"t": None}
         self.monitor = SimpleNamespace(record=lambda label: None)

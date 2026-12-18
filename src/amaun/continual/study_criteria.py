@@ -418,6 +418,12 @@ def amaun_v2_order(*, reuse_choice: str | None, backbone: Mapping[str, float], t
     if at_least(backbone["score"], bar):
         return {"option": BACKBONE, "step": 2, "temp_trained": True,
                 "reason": f"backbone SUPPORT score {backbone['score']:.4f} >= bar {bar:.4f} of the temporary adapter's"}
+    return post_training_step(utilities, tau_u)
+
+
+def post_training_step(utilities: Mapping[str, float] | None, tau_u: float | None) -> dict[str, Any]:
+    """amaun_v2's steps 3-4, after the gate and BACKBONE: FUSE into the best candidate whose utility
+    reaches ``tau_u``, else CREATE."""
     if utilities and tau_u is not None:
         best = max(utilities, key=lambda c: (utilities[c], c))
         if utilities[best] >= tau_u:

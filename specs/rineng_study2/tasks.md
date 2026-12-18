@@ -38,9 +38,12 @@
 - [ ] vLLM 0.35.0 in `.venv-vllm` on the run host; server starts for each backbone.
   On the test VM (2026-12-16): installed, imports with torch 2.14.0 / transformers 5.25.1, every
   flag of `scripts/vllm_server.sh` and the runtime LoRA load/unload routes exist. Qwen2.5-1.5B
-  server started and served (GPU0 at 9 %, 1.31 GiB KV cache). Gemma 4 and Ministral 3 not yet.
-- [ ] `scripts/validate_vllm_scoring.py` per backbone; adopt only on PASS (D-032's noise-referenced
-  rule, adopted 2026-12-16; `evaluation.vllm.validation`).
+  server started and served (GPU0 at 9 %, 1.31 GiB KV cache). Gemma 4 E4B and Ministral 3 8B
+  (2026-12-18, share 0.35, `--language-model-only`): started and served the whole validation
+  (weights 16.65 / 18.59 GiB, KV cache 55 733 / 47 104 tokens). Open: the dedicated run host.
+- [x] `scripts/validate_vllm_scoring.py` per backbone; adopt only on PASS (D-032's noise-referenced
+  rule, adopted 2026-12-16, amended 2026-12-18; `evaluation.vllm.validation`). All three pass 12/12
+  under the amended rule (below).
   Qwen2.5-1.5B on the test VM (2026-12-16; backbone + synthetic r16/r32; sentiment, qa, sum, gsm8k;
   n = 100 VALIDATION): **FAIL** under the first thresholds (|diff| ≤ 0.01, ≥ 95 % identical). Short outputs agree (sentiment
   99–100 % identical, qa 93–100 %, score diff ≤ 0.003); long greedy outputs diverge after the first
@@ -59,7 +62,27 @@
   (backbone rows reuse the noise-floor passes; gsm8k adapters at n = 300: gaps 0.013 and 0.007,
   floor 0.023 + 0.01; closest row sum r16, 35 % identical vs floor 34 %). Report:
   `results/vllm_validation/qwen2.5-1.5b_rule_testvm_2026-12-17.json` (local, gitignored).
-  Open: Gemma 4 E4B and Ministral 3 8B on the H100 (real checkpoints).
+  Gemma 4 E4B and Ministral 3 8B under the rule (test VM H100, real checkpoints, 2026-12-18):
+  **FAIL**, Gemma 8/12 rows pass and Ministral 6/12. Every failing row fails on the identical-text
+  criterion alone; every row passes the score, sign-test and adapter criteria. Failing rows: sum
+  (all three adapters on both; identical 31–38 % against floors of 47 % and 45 %; HF b1 vs b8 is
+  itself only 52 % and 50 %), gsm8k backbone on both (60.3 % vs 61.7 %; 57.0 % vs 58.3 %), and
+  Ministral's gsm8k r16 and r32 (54.0 % and 54.7 % vs 58.3 %). Two rows sit exactly on the score
+  bound at n = 300 (Gemma gsm8k r32: 4/300 against 1/300 + 0.01; Ministral gsm8k r16: 6/300 against
+  3/300 + 0.01); their sign tests show no direction (p 0.34, 0.24). Sentiment scores 0.0 on every
+  row of both: zero-shot and synthetic-adapter outputs are not the bare label ("Sentiment:
+  **Positive", "The sentiment of this"), so its score check is vacuous here; its texts are 99–100 %
+  identical. Speed-up 2–28×. Reports: `results/vllm_validation/{gemma-4-e4b,ministral-3-8b}_rule_testvm_2026-12-18.json`
+  (local, gitignored).
+  Rule amended by the authors (2026-12-18, before any Study 2 run or TEST read; D-032): identical
+  text is reported, not judged. Re-judged with `--resume` from the kept passes (nothing regenerated):
+  Gemma **PASS 12/12**, Ministral **PASS 12/12**; Qwen's 12/12 stands (the rule only got looser).
+  `NoiseRule` refuses a config that still sets `identical_margin`. Reports:
+  `results/vllm_validation/{gemma-4-e4b,ministral-3-8b}_rule_amended_testvm_2026-12-18.json`
+  (local, gitignored). *Test:* `tests/test_vllm_export.py::test_identical_text_is_reported_not_judged`.
+- [ ] `evaluation.backend: vllm` for the registered runs: needs the launcher to start one vLLM server
+  per GPU slot for the running job's backbone (its own port, share 0.35) and point the run at it;
+  `scripts/launch_study2.py` starts none today, and the config has one `base_url`.
 - [x] One engine per comparison in the stream (found 2026-12-16): SAPT's routed model has no vLLM
   path, so every Phase 6 TEST score (policies, O-LoRA, InfLoRA, SAPT) stays on HF
   (`evaluation.stream_test_backend: hf`, D-032); the engine is part of `_measure`'s cache key (a
@@ -122,11 +145,38 @@
 - [x] Full suite on the VM after these changes: 555 passed (CPU, 2026-12-17); one dummy Study 2 seed
   plus its federated phase locally, exit 0, no failures.
 
+## Code review fixes (D-035, code_review.md)
+
+- [x] Crashes: re-compression of a compressed adapter (#1), the gradient probe's memory (#3; the
+  memory rule now covers it, and the preflight checks it), and the Phase 0 projection priced per
+  path (section 1). *Test:* `tests/test_code_review_fixes.py`.
+- [x] Methodology: both-roles holdout over every host task (#5), stream merge counts (#2), the
+  baselines' longform forgetting by D-027 (#7, streams only), gate draws' post-training outcome (#9),
+  federated fusion on the client's own shards and one server round per index (#10).
+- [x] Smaller: exact module paths in the PEFT export (#4), 0.0 distance (#6), `--backbone` required
+  for actual runs (#11), input-gradient hooks removed after every checkpointed loop (#12),
+  throttled measurement saves (#13).
+- [x] 3A caching: capped streams start from their uncapped twin (dummy Study 2: all 16 Phase 6
+  streams identical with and without it), Eq. 17 merged-adapter probes once per step,
+  compress_val executes its measured fusion.
+- [x] Suite 616 passed (macOS CPU and the test VM, 2026-12-18); dummy Study 2 seed 1234 plus its
+  federated phase, exit 0, projection with every kind priced.
+- [x] Real-model memory of the fixed probes (test VM H100, 2026-12-18, peak reserved, worst shapes
+  256 + 512 and 768 + 128). Study 2 resolves `features.gradient.reference_batch_size` to 4 (the
+  review's 8 is `configs/utility/default.yaml`'s, which Study 2 does not use), so the probe ran at 4:
+  gradient probe with the memory rule 20.1 / 18.3 GiB (Gemma), 19.9 / 19.7 (Ministral); divergence
+  probe on 2 rows 31.2 / 33.7 (Gemma), 25.2 / 26.6 (Ministral). Gemma's 33.7 + the vLLM server's
+  27.9 + the CUDA context is about 63 GiB of the 80 GB card. Reports:
+  `results/memory/probe_{gemma-4-e4b,ministral-3-8b}_testvm_2026-12-18.json` (local, gitignored).
+- [ ] Open for the authors: #7 in Phases 3/5 and the federated phase; #8 (divergence on 2 examples);
+  section 3B cuts on day one (`compress_val` random order only; federated 4 clients only).
+
 ## Before any Study 2 TEST read
 
 - [x] Full suite green on the final code: 592 passed (macOS CPU, 2026-12-18, after D-034's chunked
   output loss; 592 on the test VM, CPU, the same day). One dummy Study 2 seed plus its federated phase
-  locally with it on, exit 0, no failures. Rerun after any further change.
+  locally with it on, exit 0, no failures. Rerun after any further change. Since: 616 after D-035
+  (macOS and the test VM), 617 after D-032's rule amendment (macOS, 2026-12-18).
 - [x] Real-model peak memory with checkpointing on (test VM GPU, 2026-12-18, one forward + backward
   at batch 16, plain LoRA). `check_backbone.py --batch-size 16 --seq-len 1024` (512 answer tokens,
   an upper bound no task reaches): 20.7 / 55.7 / 35.5 GiB (Qwen / Gemma / Ministral), exit 0. The

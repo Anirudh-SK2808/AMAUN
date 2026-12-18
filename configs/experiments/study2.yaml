@@ -83,15 +83,18 @@ evaluation:
     max_loaded: 8
     request_batch: 256
     # D-032 (adopted 2026-12-16): per task, vLLM may be no further from HF (batch 8) than HF at
-    # reference_batch_size is, on the backbone with the same VALIDATION examples (the HF noise floor).
-    validation: {reference_batch_size: 1, identical_margin: 0.05, score_margin: 0.01, sign_test_alpha: 0.05,
+    # reference_batch_size is, on the backbone with the same VALIDATION examples (the HF noise floor):
+    # score difference and, for 0/1 metrics, the sign test.  Identical text is reported, not judged
+    # (amended 2026-12-18, before any Study 2 run: long greedy outputs differ after one flipped tie).
+    validation: {reference_batch_size: 1, score_margin: 0.01, sign_test_alpha: 0.05,
                  n: 100, n_for: {gsm8k: 300}}
 
 decision_study:
   required_backbone: null      # one config, three backbones (--backbone)
-  # Per-run safety cap, not a design choice (authors, 2026-12-17): above the longest projected run
-  # (Ministral seed 1234, three stream orders, ~215 H100-hours).  Preflight refuses a run projected
-  # over it, and a phase that would start after it is skipped and recorded, so it must not bind.
+  # Per-run safety cap, not a design choice (authors, 2026-12-17): set above the longest run when
+  # Ministral ran three orders (~215 H100-hours); since D-034 it runs the random order only.  Preflight
+  # refuses a run projected over it, and a phase that would start after it is skipped and recorded,
+  # so it must not bind; the day-one projection (priced per path, code review section 1) checks it.
   time_budget_hours: 240
   initial_adapters:
     - {adapter_id: seed-sum,         task: sum,         role: "summarization (news)"}

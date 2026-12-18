@@ -413,7 +413,7 @@ class FullStudy(DecisionStudy):
         self.tracker.log_metric(phase=f"decision_study:{label}", **{
             k: v for k, v in record.items() if k not in ("sample_predictions", "per_example_primary")})
         cache[key] = record
-        self.ckpt.save(elapsed=self._elapsed())
+        self.ckpt.save_soon(elapsed=self._elapsed())
         return record
 
     def _evaluate(self, delta: AdapterDelta | None, task: TaskSpec, guard: Any, *, split: SplitName,
@@ -660,6 +660,9 @@ class FullStudy(DecisionStudy):
             costs[task_id] = {
                 "loss_example": loss_example, "gen_example": gen_example, "train_step": train_step,
                 "fusion_step": fusion_step,
+                # The probe above is the quality probe; Study 1 prices validation losses with it too.
+                "quality_example": loss_example,
+                "fusion_setup": max(0.0, one["wall_seconds"] - fusion_step),
                 # Feature extraction per (task, candidate): quality + divergence probes on
                 # ``probe_n`` examples (x2: candidate and A_temp) and one gradient probe.
                 "probe_candidate": 2 * probe_n * loss_example + train_step / self.runner.train_cfg.gradient_accumulation_steps,
@@ -733,7 +736,8 @@ class FullStudy(DecisionStudy):
             add("P3", "fusion_step", new.task_id, steps, "selected config (max over the grid)")
             add("P3", "gen_example", new.task_id, 2 * self._examples("label", new.task_id), "fused + reuse on new task")
             add("P3", "gen_example", old.task_id, self._examples("label", old.task_id), "fused on old task")
-            add("P3", "loss_example", new.task_id, 2 * loss_n + 2 * f.probe_examples)
+            add("P3", "loss_example", new.task_id, 2 * loss_n, "validation losses")
+            add("P3", "quality_example", new.task_id, 2 * f.probe_examples, "gate features")
             add("P3", "loss_example", old.task_id, loss_n)
             add("P3", "probe_candidate", new.task_id, 1)
         fuse_options = int(f.projection.get("fuse_options_per_task", f.fuse_top_k + 2))
@@ -742,7 +746,7 @@ class FullStudy(DecisionStudy):
             add("P5", "train_step", t, self._training_steps(t), "temporary adapter")
             add("P5", "gen_example", t, 2 * self._examples("eligibility", t), "eligibility")
             add("P5", "gen_example", t, (len(seeds) + 1) * f.probe_examples, "SUPPORT probes")
-            add("P5", "loss_example", t, (len(seeds) + 1) * f.probe_examples, "gate features")
+            add("P5", "quality_example", t, (len(seeds) + 1) * f.probe_examples, "gate features")
             add("P5", "probe_candidate", t, len(seeds), "utility features")
             add("P5", "gen_example", t, (2 + len(seeds) + fuse_options) * self._examples("test", t),
                 "TEST: CREATE, BACKBONE, REUSE, FUSE")
@@ -764,7 +768,7 @@ class FullStudy(DecisionStudy):
                     if policy != "always_separate":
                         k = min(i, len(seeds))
                         add("P6", "gen_example", t, (k + 1) * f.probe_examples, "SUPPORT probes")
-                        add("P6", "loss_example", t, (k + 1) * f.probe_examples, "gate features")
+                        add("P6", "quality_example", t, (k + 1) * f.probe_examples, "gate features")
                         add("P6", "probe_candidate", t, k, "utility features")
                         add("P6", "gen_example", t, self._examples("test", t), "arrival TEST (upper bound)")
                 if policy != "always_separate":
@@ -1044,7 +1048,8 @@ class FullStudy(DecisionStudy):
                                       "family_slices": {k: tuple(v) for k, v in m["features"]["family_slices"].items()}})
             supervision.examples.append(SupervisionExample(
                 candidate_id=m["old_adapter"], task_id=m["new_task"], features=vector, targets=m["targets"],
-                proxy=False, proxy_steps=None, beneficial=m["beneficial"], host_task=m["old_task"]))
+                proxy=False, proxy_steps=None, beneficial=m["beneficial"], host_task=m["old_task"],
+                host_tasks=tuple(m.get("old_tasks") or [m["old_task"]])))
             gate_examples.append(GateExample(task_id=m["new_task"], candidate_id=m["old_adapter"],
                                              features=m["gate_features"], gap=m["reuse_gap_measured"]))
         supervision.n_pairs_considered = supervision.n_pairs_evaluated = len(measurements)

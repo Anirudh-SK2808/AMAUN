@@ -39,6 +39,9 @@ def main() -> int:
     parser.add_argument("--resume", action="store_true",
                         help="continue the run recorded in decision_study/checkpoint/state.json")
     args = parser.parse_args()
+    if args.run_mode == "actual" and not args.backbone:   # code review #11: the config's default
+        # model is not a Study 2 backbone (dummy runs pick the tiny model themselves)
+        parser.error("--backbone is required (one of study2.seeds_by_backbone's backbones)")
 
     cfg = resolve_from_args(args)
     if args.experiment_id is None:

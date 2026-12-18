@@ -73,7 +73,7 @@ class Holdout:
                 missing = [e for e in train if e.host_task is None]
                 if missing:
                     raise ValueError("both_roles holdout needs host_task on every supervision example")
-                train = [e for e in train if self.group(e.host_task) != held_out]
+                train = [e for e in train if all(self.group(t) != held_out for t in e.all_host_tasks())]
             yield held_out, train, test
 
 

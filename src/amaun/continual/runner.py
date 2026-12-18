@@ -150,6 +150,9 @@ class ContinualRunner:
         self.kd_cfg = KDConfig.from_config(cfg.section("kd"))
 
         self.peft_model = ensure_lora(backbone.model, self.lora_spec)
+        # D-034 memory rule for the gradient probe; Study 2 switches it on (Study 1's probes unchanged).
+        self.probe_checkpointing = False
+        self.probe_loss_chunk: int | None = None
         self.baseline_fingerprint = backbone.fingerprint
         self.representations: dict[str, TaskRepresentation] = {}
         self.matrix = PerformanceMatrix(task_order=[], score_name="primary_score")
@@ -305,7 +308,8 @@ class ContinualRunner:
             self.peft_model, temp_delta, probe, self.backbone.device, ece_bins=ece_bins
         ) if probe else {}
         temp_gradients = (
-            probe_gradients(self.peft_model, temp_delta, reference, self.backbone.device)
+            probe_gradients(self.peft_model, temp_delta, reference, self.backbone.device,
+                            gradient_checkpointing=self.probe_checkpointing, loss_chunk=self.probe_loss_chunk)
             if reference is not None else {}
         )
 
@@ -321,7 +325,8 @@ class ContinualRunner:
                 self.peft_model, entry.delta, probe, self.backbone.device, ece_bins=ece_bins
             ) if probe else {}
             candidate_gradients = (
-                probe_gradients(self.peft_model, entry.delta, reference, self.backbone.device)
+                probe_gradients(self.peft_model, entry.delta, reference, self.backbone.device,
+                                gradient_checkpointing=self.probe_checkpointing, loss_chunk=self.probe_loss_chunk)
                 if reference is not None else {}
             )
             latency = (
