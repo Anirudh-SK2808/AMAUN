@@ -178,8 +178,11 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
     order = list(order if order is not None else cfg["order"])
     naive = bool(cfg.get("reevaluate_all_each_step", False))
     state_key = f"P6:{name}:state"
-    state = study.ckpt.unit(state_key) or {"step": 0, "entries": [], "serving": {}, "trajectory": [],
-                                           "arrival": {}, "decisions": {}, "compressions": []}
+    # D-041: the checkpoint holds a copy of the state as of the last finished step.  The step below
+    # edits ``state`` in place, and a checkpoint save mid-step (a cached measurement) or a retry after
+    # running out of GPU memory must not see a half-finished step.
+    state = copy.deepcopy(study.ckpt.unit(state_key)) or {"step": 0, "entries": [], "serving": {}, "trajectory": [],
+                                                          "arrival": {}, "decisions": {}, "compressions": []}
     state.setdefault("compressions", [])
     stream_dir = Path(study.tracker.paths.adapters) / "_stream" / name
 
@@ -356,7 +359,7 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
             "decision_seconds": decision_seconds, "merge_seconds": merge_seconds,
         })
         state["step"] = index + 1
-        study.ckpt.save_unit(state_key, state, elapsed=study._elapsed())
+        study.ckpt.save_unit(state_key, copy.deepcopy(state), elapsed=study._elapsed())
 
     fork(len(order))     # a cap the uncapped stream never reached: the capped stream is this one
     entries = [_materialise(study, item) for item in state["entries"]]

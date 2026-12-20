@@ -329,4 +329,10 @@
   effects) now wait 180 s and retry up to 10 times on `torch.OutOfMemoryError`; retries are recorded in
   the checkpoint state. Gemma restarted in place with its vLLM server kept. *Test:* `tests/test_d040.py`;
   suite 728 passed (macOS).
+- [x] Longer out-of-memory retry, Phases 5 and 6 (D-041, 2026-12-20). The other user's job held GPU 1 for
+  over an hour (Gemma lost 2 more pairs) and a second one took GPU 0's free memory ahead of Ministral's
+  next Phase 5 training. The retry now waits up to 8 hours (160 × 180 s) and covers each Phase 5 task and
+  option and each Phase 6 unit; Phase 6 streams load and save their state as a copy, so neither a retry
+  nor a resume sees a half-finished step. Both runs restarted in place with their vLLM servers kept.
+  *Test:* `tests/test_d041.py`; suite 733 passed (macOS).
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).

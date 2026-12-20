@@ -31,6 +31,7 @@ recorded weights.  InfLoRA's basis is built from a token sample per module (``ac
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import itertools
 import math
@@ -649,7 +650,8 @@ def sapt_reflect(study: Any, routed: RoutedModel, memory: Mapping[str, Any], set
 def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[str]) -> dict[str, Any]:
     settings = baseline_settings(study.cfg, method)
     state_key = f"P6:{name}:state"
-    state = study.ckpt.unit(state_key) or {"step": 0, "branches": [], "records": {}, "arrival": {}}
+    # D-041: the checkpoint holds a copy of the state as of the last finished step (see run_stream).
+    state = copy.deepcopy(study.ckpt.unit(state_key)) or {"step": 0, "branches": [], "records": {}, "arrival": {}}
     root = Path(study.tracker.paths.adapters) / "_baselines" / name
     root.mkdir(parents=True, exist_ok=True)
     branches = [AdapterDelta.load(path) for path in state["branches"]]
@@ -732,7 +734,7 @@ def run_baseline_stream(study: Any, *, method: str, name: str, order: Sequence[s
         previous = state.get(method_file[0]) if method_file else None
         if method_file:
             state[method_file[0]] = str(method_file[1])
-        study.ckpt.save_unit(state_key, state, elapsed=study._elapsed())
+        study.ckpt.save_unit(state_key, copy.deepcopy(state), elapsed=study._elapsed())
         if previous and previous != state.get(method_file[0]):
             Path(previous).unlink(missing_ok=True)       # superseded by the step just committed
 

@@ -1659,6 +1659,45 @@ are reused, so a retried unit's wall time can read short. Gemma s1234 was restar
 server kept) to redo its missing Phase 3 pairs under the retry; Ministral s1234 (Phase 5 by then) picks
 the code up at its next session.
 
+## D-041 — The out-of-memory retry waits up to 8 hours and covers Phases 5 and 6
+
+**Status:** `RESOLVED` 2026-12-20 — approved by the authors; deployed to both running runs (Ministral
+mid-Phase 5, Gemma mid-Phase 3).
+
+**Finding (run host, 2026-12-20, commit `3b9df27`).** D-040's 30-minute window was too short. The other
+user's job (about 17 GiB) held GPU 1 from about 09:17 to past 10:40, so Gemma lost two more Phase 3
+pairs after ten retries each (qa-B → sum at 09:49, qa-B → xsum at 10:21). A second such job appeared on
+GPU 0 and took the memory Ministral's run had returned after BERTScore scoring (`torch.cuda.empty_cache`),
+leaving about 3 GiB free when Ministral's next Phase 5 task would train its temporary adapter
+(billsum's took about 29 GiB; the run held 19.6). Phase 5 did not retry: each task would have failed in
+seconds, Phase 5 would have been marked done without them, and no resume redoes a finished phase.
+Ministral's run was paused (`SIGSTOP`, during billsum's untimed scoring) until this change was
+deployed.
+
+**Decision.**
+1. `OOM_RETRY_ATTEMPTS` is 160 (8 hours at 180 s); the wait is unchanged.
+2. `retry_oom=True` on each Phase 5 task (`P5:<task>`) and each Phase 5 option (`P5:<task>:option:<key>`),
+   and on each Phase 6 unit (Study 1's streams; Study 2's streams and continual-LoRA baselines). A
+   retried task reruns from the start and reads back its finished inner units (the temporary adapter,
+   each measured option), as a resume does. An option's own retry runs first; only once it is spent is
+   the option logged as failed, as before.
+3. A Phase 6 stream edits its state in place during a step. The state is now loaded as a copy of the
+   checkpointed unit and saved as a copy at the end of each step (`run_stream`, `run_baseline_stream`),
+   so the checkpoint always holds the state as of the last finished step. Before, the checkpoint unit
+   was the live object: a whole-checkpoint save mid-step (cached measurements call `save_soon`) wrote a
+   half-finished step to disk, which a resume would then repeat on top of (a baseline stream would
+   append the same branch twice), and a retry would do the same in memory.
+
+Phases 1 and 7 and the federated settings are unchanged. *Test:* `tests/test_d041.py`.
+
+**Consequences.** Results are unchanged: a retried unit runs the same computation, and a stream resumes
+from its last finished step as before. While another user's job holds a card, the run waits instead of
+losing units, for up to 8 hours per unit. A retried Phase 5 task logs its policy decisions again in
+`decisions.jsonl`, as a resume already does (nothing reads that log; `evaluation_<task>.json` holds the
+decisions of the attempt that finished). Both runs were restarted in place (vLLM servers kept): Gemma
+redoes its lost Phase 3 pairs now, and Ministral repeats only billsum's unsaved steps (eligibility,
+decisions, gate draws, scoring).
+
 ## Summary
 
 | ID | Topic | Status | Blocks |
@@ -1703,3 +1742,4 @@ the code up at its next session.
 | D-038 | Answer-format lines for the label, extractive-QA, FinQA and dialogue prompts; GSM8K's answer cap 512 (zero-shot answers ran past the cap or missed the metric's format) | RESOLVED 2026-12-19 (decided by the authors on VALIDATION measurements; all runs restart) | — |
 | D-039 | Whole-split windows for DBpedia / SQuAD v2, SQuAD v2 rows held by qa removed, middle truncation and label slack for all Study 2 tasks; frozen task embedding, SAPT joint reflection, ELI5 scaling, train-first charge | RESOLVED 2026-12-19 (decided by the authors; all runs restart) | — |
 | D-040 | Phase 2 / Phase 3 units retry after running out of GPU memory (180 s wait, up to 10 times; shared GPUs) | RESOLVED 2026-12-20 (approved by the authors; Gemma restarted in place) | — |
+| D-041 | Out-of-memory retry for up to 8 h, also in Phases 5 and 6; stream state checkpointed as a copy | RESOLVED 2026-12-20 (approved by the authors; both runs restarted in place) | — |

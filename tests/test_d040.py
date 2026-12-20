@@ -40,12 +40,6 @@ def test_out_of_memory_is_recognised():
     assert not is_cuda_oom(ValueError("out of memory"))
 
 
-def test_registered_wait_covers_the_longest_burst_seen():
-    # The longest burst on the run host lasted 7 minutes (2026-12-20, 02:49-02:56).
-    assert full_study.OOM_RETRY_ATTEMPTS == 10
-    assert full_study.OOM_RETRY_WAIT_SECONDS == 180.0
-
-
 def test_retries_after_out_of_memory_then_returns(cleanups):
     sleeps = []
     flaky = _Flaky(3, torch.OutOfMemoryError("CUDA out of memory."))
@@ -110,12 +104,9 @@ def test_unit_without_the_flag_fails_as_before(cleanups):
     assert flaky.calls == 1 and "oom_retries" not in study.ckpt.state and study.ckpt.saved == {}
 
 
-def test_only_the_side_effect_free_units_retry():
-    # Phase 2's grid, Phase 3's pairs and Study 2's fused-host pairs; Phases 1, 5, 6 and 7 change saved
-    # state part-way through a unit and keep failing as before.
+def test_phase2_and_phase3_units_retry():
+    # Phase 2's grid, Phase 3's pairs and Study 2's fused-host pairs.  D-041 adds Phases 5 and 6
+    # (tests/test_d041.py), and holds the registered wait.
     assert "retry_oom=True" in inspect.getsource(FullStudy.phase2_fusion_selection)
     assert "retry_oom=True" in inspect.getsource(FullStudy.phase3_supervision)
     assert "retry_oom=True" in inspect.getsource(Study2.phase3_supervision)
-    for method in (FullStudy.phase1_seeds, FullStudy.phase5_evaluation, FullStudy.phase6_stream,
-                   Study2.phase6_stream, Study2.phase_federated):
-        assert "retry_oom" not in inspect.getsource(method), method.__qualname__

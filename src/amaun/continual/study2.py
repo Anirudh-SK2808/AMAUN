@@ -570,7 +570,7 @@ class Study2(FullStudy):
                              for c in self.s2.stream_caps if cap is None and c is not None]
                     try:
                         runs[name] = self._unit(key, lambda p=policy, c=cap, n=name, s=sequence, f=forks: run_stream(
-                            self, policy=p, cap=c, name=n, order=s, fork_into=f))
+                            self, policy=p, cap=c, name=n, order=s, fork_into=f), retry_oom=True)
                     except Exception as exc:
                         self.failures.append({"phase": "P6", "unit": key, "error": f"{type(exc).__name__}: {exc}"})
                         log.exception("stream run %s failed", name)
@@ -585,7 +585,7 @@ class Study2(FullStudy):
                     from amaun.baselines.continual_lora import run_baseline_stream
 
                     runs[name] = self._unit(key, lambda b=baseline, n=name, s=sequence: run_baseline_stream(
-                        self, method=b, name=n, order=s))
+                        self, method=b, name=n, order=s), retry_oom=True)
                 except Exception as exc:
                     self.failures.append({"phase": "P6", "unit": key, "error": f"{type(exc).__name__}: {exc}"})
                     log.exception("baseline stream %s failed", name)

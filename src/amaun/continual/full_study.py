@@ -102,9 +102,10 @@ PHASES = ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7")
 
 #: D-040: a unit with no side effects (Phase 2's grid, Phase 3's pairs) that runs out of GPU memory
 #: waits and runs again instead of failing in seconds.  The run host's cards are shared, and another
-#: user's job can take a card's free memory for a few minutes.  Module constants, not config keys, so
-#: a resumed run keeps its config hash.
-OOM_RETRY_ATTEMPTS = 10
+#: user's job can take a card's free memory.  D-041: such a job held a card for over an hour, so a
+#: unit now waits up to 8 hours (160 attempts 3 minutes apart), and Phases 5 and 6 retry too.  Module
+#: constants, not config keys, so a resumed run keeps its config hash.
+OOM_RETRY_ATTEMPTS = 160
 OOM_RETRY_WAIT_SECONDS = 180.0
 
 
@@ -372,7 +373,8 @@ class FullStudy(DecisionStudy):
 
     def _unit(self, key: str, compute, *, retry_oom: bool = False) -> Any:
         """Return a finished unit's stored result, or compute, store and return it.  ``retry_oom``
-        (D-040) is only for units with no side effects: a retry reruns ``compute`` from the start."""
+        (D-040, D-041) is only for units a retry can rerun from the start: no side effects, or only
+        finished inner units and checkpointed state that the rerun picks up as a resume would."""
         if self.ckpt.has_unit(key):
             return self.ckpt.unit(key)
         if retry_oom:
@@ -1461,7 +1463,8 @@ class FullStudy(DecisionStudy):
         for key in keys:
             unit = f"P5:{task_id}:option:{key}"
             try:
-                options[key] = self._unit(unit, lambda k=key: self._measure_option(task_id, k, temp, candidates))
+                options[key] = self._unit(unit, lambda k=key: self._measure_option(task_id, k, temp, candidates),
+                                          retry_oom=True)
             except Exception as exc:
                 self.failures.append({"phase": "P5", "unit": unit, "error": f"{type(exc).__name__}: {exc}"})
                 log.exception("option %s for %s failed", key, task_id)
@@ -1585,7 +1588,10 @@ class FullStudy(DecisionStudy):
         for index, spec in enumerate(self.study.evaluation_tasks, start=1):
             key = f"P5:{spec.task_id}"
             try:
-                results[spec.task_id] = self._unit(key, lambda s=spec, i=index: self.phase5_task(s, i))
+                # D-041: a retry reruns the task; its finished inner units (the temporary adapter, each
+                # measured option) are read back, as on a resume.
+                results[spec.task_id] = self._unit(key, lambda s=spec, i=index: self.phase5_task(s, i),
+                                                   retry_oom=True)
             except Exception as exc:
                 self.failures.append({"phase": "P5", "unit": key, "error": f"{type(exc).__name__}: {exc}"})
                 log.exception("evaluation task %s failed", spec.task_id)
@@ -1613,7 +1619,8 @@ class FullStudy(DecisionStudy):
                 name = f"{policy}_{self._cap_label(cap)}"
                 key = f"P6:{name}"
                 try:
-                    runs[name] = self._unit(key, lambda p=policy, c=cap, n=name: run_stream(self, policy=p, cap=c, name=n))
+                    runs[name] = self._unit(key, lambda p=policy, c=cap, n=name: run_stream(self, policy=p, cap=c, name=n),
+                                            retry_oom=True)
                 except Exception as exc:
                     self.failures.append({"phase": "P6", "unit": key, "error": f"{type(exc).__name__}: {exc}"})
                     log.exception("stream run %s failed", name)
