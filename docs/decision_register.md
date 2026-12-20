@@ -1698,6 +1698,83 @@ decisions of the attempt that finished). Both runs were restarted in place (vLLM
 redoes its lost Phase 3 pairs now, and Ministral repeats only billsum's unsaved steps (eligibility,
 decisions, gate draws, scoring).
 
+## D-042 — AMAUN's fuse step decides from a sample of the fused adapter; v0's constant features get z = 0
+
+**Status:** `DRAFT` 2026-12-20 — design frozen before any Gemma 4 or Qwen 2.5 Phase 5 result is seen.
+Implemented and tested locally; not deployed. The running Study 2 runs keep the registered method; this
+applies to the reruns after them, with the authors' approval. A revision, not a pre-registered method:
+it was designed after Ministral's first Phase 5 results.
+
+**Finding (Ministral 3 8B, Phase 5 tasks 1–6, run on `62ba033`).** The registered utility network fused
+every arrival and was acceptable on 2 of the 4 eligible tasks, fusing into the most fragile hosts
+(summarisation, 7–11 % forgetting). Diagnosis (offline, stored results only):
+1. *Bug (also Study 1).* `historical.Age_i` is constant in Phase 3 (std 0). `amaun_v0`'s normaliser
+   keeps constant features, so in Phase 5 the feature's z-score is about 10^8 × the task index, every
+   head saturates and U = 2 ln 2 = 1.386 for every host. Study 1's `amaun_v0` shows the same 1.386 on all
+   5 tasks, so its reported `amaun_v0` results come from this bug.
+2. *Read-out (as D-019 specified).* `memory` and `communication` are both the stored size (constant), and
+   `confidence` and `long_term_loss` are both the new task's post-fusion loss. In Phase 5 those two loss
+   heads add about +1.0 to every host's U, above τ_u = 0.363.
+3. *No host signal.* On held-out tasks the forgetting head is no better than the mean and the score head
+   is worse. Whether a host's answers survive fusion is not among the 54 features: sentiment and topic
+   hosts lose under 0.5 % on all 6 tasks; dialogue, summarisation and instruction hosts lose 2–18 %.
+4. *Phase 3 is unlike real arrivals.* Phase 5's adapters sit 4–6 SD outside Phase 3's feature range, and
+   the dialogue host, safe in Phase 3, loses 5–18 % in Phase 5.
+5. *Noisy label.* An option's acceptability on one random half of the TEST examples agrees with the other
+   half 78 % of the time.
+
+Offline pilots on stored per-example predictions (a 32-example sample drawn at random, the decision
+judged on the remaining examples, 10–50 draws; 4 eligible tasks per study; acceptable / share fused):
+registered network 2/4, 100 % (Ministral) and 4/4, 0 % (Study 1); the design below 3.9/4, 12 % and
+4.0/4, 0 %; the same design with a one-hidden-layer network (8 units, Study 1's settings) 3.9/4, 10 % and
+3.7/4, 8 %; the simple rule in 2(g) 3.5/4, 45 % and 3.8/4, 5 %. Not adopted: pooling training pairs
+across backbones (no clear gain, and it would make one run depend on another), a per-example σ (bolder
+and less safe), and early rejection after 16 sample examples (catches 10–16 % of unacceptable hosts,
+saves 6–12 % of the sampling).
+
+**Decision.**
+1. *Correction.* `FeatureNormalizer.transform` gives z = 0 to a feature whose training standard deviation
+   is at most `CONSTANT_STD` (1e-12). The revised models already drop such features, so only `amaun_v0`
+   changes. Study 1's `amaun_v0` results are re-scored with it.
+2. *Fuse step* (`full_study.fuse_step: sample_correction`; `utility_network`, the default, keeps the
+   registered step):
+   1. For each candidate host (every one, or only the `sample_hosts` with the best SUPPORT probe-loss
+      gain when that is set), fuse the temporary adapter into the host with the selected fusion variant.
+      Generate `sample_examples` (32) SUPPORT examples of each task the host serves, with the fused adapter
+      and with the host alone, and of the new task, with the fused and the temporary adapter.
+   2. Five features: the share of the host's sample answers that fusion leaves unchanged (lowest over its
+      tasks), the sample forgetting (largest over its tasks), the new task's sample retention against the
+      temporary adapter (D-027's rules on an interval-scale metric), and two host features from the host's
+      own sample answers: log(1 + mean answer words) and the share of answers of at most 3 words.
+   3. The model is ridge with two outputs: the correction from the sample's retention (clipped to
+      [0.5, 1.5]) and forgetting to the values on the remaining examples. Inputs are z-scored on the
+      training pairs, constant ones dropped, and clipped to [−3, 3]. λ is chosen from {0.1, 1, 10, 100}
+      by the study's task holdout (C5); σ per output is that cross-validation's residual RMSE.
+   4. Training pairs are every Phase 3 pair (seed and fused hosts), from their stored per-example
+      VALIDATION predictions: a 32-example subset of each task, seeded, is the sample and the rest the
+      target. Phase 4 fits the model and saves it to `utility_network/sample_model.json`.
+   5. The host is the candidate with the highest P(forgetting ≤ 1 %). P(acceptable) = P(retention ≥ 98 %)
+      × P(forgetting ≤ 1 %) under each output's Gaussian prediction. FUSE into that host if
+      P(acceptable) ≥ 0.5 (`sample_threshold`), else CREATE.
+   6. The steps before the fuse step are unchanged (reuse gate, BACKBONE). `amaun_train_first`'s REUSE
+      evidence and `amaun_v0` keep the registered models. `amaun_v2`'s fuse step and the FUSE host of its
+      cap-aware choice use the new model; its prediction for COMPRESSing a stored pair keeps the
+      registered heads (nothing is sampled for stored pairs). The fused adapter the decision sampled is the one Phase 5 measures and Phase 6
+      executes, with no second fusion.
+   7. A Phase 5 policy `sample_rule` reports the simple rule on the same samples: among hosts with sample
+      forgetting ≤ 1 %, the one whose answers change least; FUSE if its sample retention ≥ 100 %.
+3. Reported beside it: the registered network (from the current runs), `amaun_v0` with the correction,
+   `sample_rule`, and offline the one-hidden-layer network.
+
+*Test:* `tests/test_d042.py`.
+
+**Consequences.** Ministral's result under this design is post hoc; Gemma's and Qwen's reruns are the
+prospective test. A decision now fuses into every candidate and generates 64 SUPPORT examples per host
+plus 32 for the new task (roughly 5 minutes per decision on Ministral, more where the selected fusion
+variant optimises: Gemma's runs 100 steps per fusion). `sample_hosts` caps that cost. The design changes
+`full_study`, hence the config hash: how the reruns reuse the finished Phases 0–3 is decided before
+deployment.
+
 ## Summary
 
 | ID | Topic | Status | Blocks |
@@ -1743,3 +1820,4 @@ decisions, gate draws, scoring).
 | D-039 | Whole-split windows for DBpedia / SQuAD v2, SQuAD v2 rows held by qa removed, middle truncation and label slack for all Study 2 tasks; frozen task embedding, SAPT joint reflection, ELI5 scaling, train-first charge | RESOLVED 2026-12-19 (decided by the authors; all runs restart) | — |
 | D-040 | Phase 2 / Phase 3 units retry after running out of GPU memory (180 s wait, up to 10 times; shared GPUs) | RESOLVED 2026-12-20 (approved by the authors; Gemma restarted in place) | — |
 | D-041 | Out-of-memory retry for up to 8 h, also in Phases 5 and 6; stream state checkpointed as a copy | RESOLVED 2026-12-20 (approved by the authors; both runs restarted in place) | — |
+| D-042 | AMAUN's fuse step decides from a 32-example sample of each fused host (ridge correction model, host first, P(acceptable) ≥ 0.5); `amaun_v0`'s constant features get z = 0 | DRAFT 2026-12-20 (frozen before Gemma/Qwen Phase 5; implemented locally, not deployed) | reruns of AMAUN |

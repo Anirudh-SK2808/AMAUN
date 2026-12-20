@@ -135,8 +135,11 @@ class FeatureNormalizer:
                 f"{vector.signature()}. This usually means a feature family was toggled "
                 f"without refitting the normaliser."
             )
+        # D-042: a feature that never varied on the fit split gets z = 0.  Dividing a later, different
+        # value by its zero spread gave ~1e8 (amaun_v0's historical.Age_i in Phase 5), which saturated
+        # every head.  On the fit split itself the value equals the mean, so z was 0 there already.
         scaled = [
-            (value - mu) / (sigma + self.epsilon)
+            0.0 if sigma <= CONSTANT_STD else (value - mu) / (sigma + self.epsilon)
             for value, mu, sigma in zip(vector.values, self.mean, self.std)
         ]
         if self.active is None:

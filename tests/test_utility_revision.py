@@ -66,7 +66,9 @@ def test_constant_features_are_dropped_and_a_later_change_stays_finite():
     row = normalizer.transform(later, run_mode="dummy")
     assert len(row) == 3 and all(abs(v) < 10 for v in row)
     legacy = FeatureNormalizer().fit(vectors, split="utility_train", run_mode="dummy")
-    assert abs(legacy.transform(later, run_mode="dummy")[3]) > 1e8                  # the defect D-029 removes
+    # Before D-042 this was ~1e9 (the defect D-029 removes by dropping the feature); D-042 also gives a
+    # normaliser that keeps constant features (amaun_v0's) z = 0 for them.
+    assert legacy.transform(later, run_mode="dummy")[3] == 0.0
 
 
 def test_a_saved_normaliser_keeps_its_mask(tmp_path):
