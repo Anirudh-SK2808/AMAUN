@@ -246,16 +246,6 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
                                                         entries=entries)
                         if capped is not None:
                             decision["at_cap_option"], decision["at_cap"] = capped["option"], capped
-                    # D-042: the stream executes the fused adapter the decision sampled, not a second fusion.
-                    sampled = decided.get("sampled_fusions") or {}
-                    to_run = (decision.get("at_cap_option") if at_cap and decision.get("at_cap_option")
-                              and decision["option"].partition(":")[0] == criteria.CREATE else decision["option"])
-                    if to_run and to_run.startswith("FUSE:") and to_run.partition(":")[2] in sampled:
-                        delta, fusion = sampled[to_run.partition(":")[2]]
-                        decision["prebuilt"] = {"option": to_run, "delta": delta, "fusion": fusion}
-                    if decided.get("sample") is not None:
-                        decision["sample_choice"] = decided["sample"]["choice"]
-                    del decided, sampled
             finally:
                 study.runner.repository = seeds
         # None when nothing was decided (an empty repository, always_separate, compress_val below its cap).
@@ -361,9 +351,7 @@ def run_stream(study: Any, *, policy: str, cap: int | None, name: str,
         state.setdefault("trajectory_scores", {}).update(scores_now)
         state["decisions"][task_id] = {"chosen": decision["option"], "executed": executed,
                                        "reason": decision.get("reason"), "fallback": decision.get("fallback"),
-                                       "trained_adapter": _trained_adapter(policy, decision, executed),
-                                       **({"sample_choice": decision["sample_choice"]}
-                                          if decision.get("sample_choice") is not None else {})}
+                                       "trained_adapter": _trained_adapter(policy, decision, executed)}
         state["trajectory"].append({
             "step": index, "task_id": task_id, "chosen": decision["option"], "executed": executed,
             "repository_size": len(entries), "repository_bytes": sum(e.delta.storage_bytes() for e in entries),

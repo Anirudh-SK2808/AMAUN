@@ -335,18 +335,4 @@
   option and each Phase 6 unit; Phase 6 streams load and save their state as a copy, so neither a retry
   nor a resume sees a half-finished step. Both runs restarted in place with their vLLM servers kept.
   *Test:* `tests/test_d041.py`; suite 733 passed (macOS).
-- [ ] AMAUN's fuse step from samples of the fused hosts; `amaun_v0`'s constant features get z = 0 (D-042,
-  DRAFT 2026-12-20). The registered utility network fused every Ministral arrival into fragile hosts
-  (2 of 4 eligible tasks acceptable). With `full_study.fuse_step: sample_correction`, each candidate is
-  fused and its old tasks sampled on 32 SUPPORT examples; a logistic forgetting model (chosen on Phase 3 by
-  out-of-fold Brier score) picks the host; the new task is checked on that host's own 128-example sample
-  (paired-bootstrap SE); FUSE if P(forgetting ok) × P(retention ok) ≥ 0.5. Phase 4 fits the model from
-  Phase 3's stored per-example predictions; Phase 5 and the streams reuse the sampled fusion; a
-  `sample_rule` policy reports the simple rule. First version pushed as `866556c` (it never fused on
-  Ministral's 12 tasks); this revision is local. Not deployed. `scripts/switch_fuse_step.py` switches a stopped run
-  in place (fuse-step keys only; registered outputs archived; Phase 3, Phase 5 options and untouched streams
-  kept). Open: the authors' approval to deploy. *Test:* `tests/test_d042.py`, `tests/test_d042_switch.py`
-  (and `tests/test_utility_revision.py`'s
-  legacy-normaliser check, now z = 0); dummy-tier Study 2 through Phase 6 with the step on; Ministral's
-  stored Phase 3 gives 162 of 162 rows.
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).

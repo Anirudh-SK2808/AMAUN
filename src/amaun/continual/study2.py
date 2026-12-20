@@ -33,7 +33,7 @@ from amaun.adapters.delta import AdapterDelta
 from amaun.adapters.metadata import AdapterOrigin
 from amaun.adapters.repository import AdapterEntry
 from amaun.continual import study_criteria as criteria
-from amaun.continual.full_study import SAMPLE_STEP, FullStudy, predicted_heads
+from amaun.continual.full_study import FullStudy, predicted_heads
 from amaun.data.splits import SplitName
 from amaun.errors import PreconditionError
 from amaun.manager.reuse_gate import _squared_distance
@@ -646,24 +646,18 @@ class Study2(FullStudy):
     def cap_aware_stream(self, *, task_id: str, index: int, decided: Mapping[str, Any],
                          entries: Sequence[AdapterEntry]) -> dict[str, Any] | None:
         """amaun_v2 at the cap in a stream: FUSE host vs COMPRESS a stored pair vs BACKBONE (FR-S3.1)."""
+        frozen = self.models.get("amaun")
+        if frozen is None:
+            return None
         probes = decided["probes"]
-        if self.full.fuse_step == SAMPLE_STEP:
-            # D-042: the FUSE host and its predicted outcome come from the sample-correction model; the
-            # stored-pair (COMPRESS) prediction keeps the registered utility model's heads.
-            choice = (decided.get("sample") or {}).get("choice")
-            best_host = (choice["host_id"], choice["retention"], choice["forgetting"]) if choice else None
-        else:
-            frozen = self.models.get("amaun")
-            if frozen is None:
-                return None
-            vectors = {cid: _vector(v) for cid, v in (decided.get("features") or {}).items()}
-            heads = predicted_heads(frozen, vectors, run_mode=self.cfg.run_mode.value) if vectors else {}
-            host = max(heads, key=lambda c: (heads[c]["utility"], c)) if heads else None
-            best_host = (host, heads[host]["primary_score"], heads[host]["forgetting"]) if host else None
+        vectors = {cid: _vector(v) for cid, v in (decided.get("features") or {}).items()}
+        heads = predicted_heads(frozen, vectors, run_mode=self.cfg.run_mode.value) if vectors else {}
+        host = max(heads, key=lambda c: (heads[c]["utility"], c)) if heads else None
         best_pair = self.stored_pair_prediction(entries, index)
         return criteria.cap_aware_choice(
             backbone_score=probes["backbone"]["score"], temp_score=probes["temp"]["score"],
-            best_host=best_host, best_pair=best_pair, interval_scale=self.interval_scale(task_id))
+            best_host=(host, heads[host]["primary_score"], heads[host]["forgetting"]) if host else None,
+            best_pair=best_pair, interval_scale=self.interval_scale(task_id))
 
     def stored_pair_prediction(self, entries: Sequence[AdapterEntry], index: int) -> tuple[str, str, float, float] | None:
         """Eq. 17: the ordered stored pair (keep, merged) with the smallest predicted degradation."""
