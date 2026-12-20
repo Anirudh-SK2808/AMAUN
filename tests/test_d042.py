@@ -1,4 +1,5 @@
-"""D-042: v0's constant features get z = 0, and AMAUN's fuse step decides from a sample of each fused host."""
+"""D-042: v0's constant features get z = 0, and AMAUN's fuse step decides from a sample of each fused host
+(a learned forgetting model chooses the host; the new task is checked on that host's own sample)."""
 
 from __future__ import annotations
 
@@ -17,8 +18,8 @@ from amaun.continual.full_study import FullStudy, FullStudyConfig
 from amaun.errors import PreconditionError
 from amaun.features.base import FeatureVector
 from amaun.features.normalizer import FeatureNormalizer
-from amaun.manager.sample_utility import (SAMPLE_FEATURES, SampleCorrectionModel, SampleRow, host_features, phi,
-                                          simple_rule, unchanged_share)
+from amaun.manager.sample_utility import (SAMPLE_FEATURES, ForgettingModel, SampleRow, host_features, p_acceptable,
+                                          phi, retention_check, simple_rule_host, unchanged_share)
 from amaun.manager.utility_cv import Holdout
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,82 +43,90 @@ def test_features_from_answers():
         unchanged_share(["a"], ["a", "b"])
     log_words, short = host_features(["yes", "the answer is forty two"])
     assert log_words == pytest.approx(math.log1p(3.0)) and short == 0.5
+    assert len(SAMPLE_FEATURES) == 4
     with pytest.raises(ValueError):
-        SampleRow("t", "h", ("o",), [0.0] * 4)
+        SampleRow("t", "h", ("o",), [0.0] * 5)
     with pytest.raises(ValueError):
-        SampleRow("t", "h", ("o",), [0.0, 0.0, 1.0, float("nan"), 1.0])
+        SampleRow("t", "h", ("o",), [0.0, 0.0, 1.0, float("nan")])
 
 
-def _row(host, *, unchanged=1.0, forgetting=0.0, retention=1.0, words=(0.7, 1.0), task="new",
-         host_tasks=None, true=None):
-    out = SampleRow(task, host, tuple(host_tasks or [f"t-{host}"]), [*words, unchanged, forgetting, retention])
-    if true is not None:
-        out.retention, out.forgetting = true
+def test_retention_check_uses_the_samples_own_uncertainty():
+    same = retention_check([1.0, 0.0] * 32, [1.0, 0.0] * 32)
+    assert same["retention"] == pytest.approx(1.0) and same["se"] == pytest.approx(1e-4)     # no difference at all
+    assert same["p_retention_ok"] == pytest.approx(1.0)
+    drop = retention_check([1.0] * 54 + [0.0] * 10, [1.0] * 64)                               # 84 % kept
+    assert drop["retention"] == pytest.approx(54 / 64) and drop["p_retention_ok"] < 0.01
+    assert drop == retention_check([1.0] * 54 + [0.0] * 10, [1.0] * 64)                       # seeded
+    gain = retention_check([0.5] * 8, [0.6] * 8, [0.1] * 8)                                   # D-027 gain retention
+    assert gain["retention"] == pytest.approx(0.8)
+    with pytest.raises(ValueError):
+        retention_check([1.0], [1.0, 1.0])
+    assert p_acceptable(0.8, 0.5) == pytest.approx(0.4)
+
+
+def _row(host, *, unchanged=1.0, forgetting=0.0, words=(0.7, 1.0), task="new", host_tasks=None, true=None):
+    out = SampleRow(task, host, tuple(host_tasks or [f"t-{host}"]), [*words, unchanged, forgetting])
+    out.forgetting = true
     return out
 
 
-def test_simple_rule():
-    rows = [_row("a", unchanged=0.9, forgetting=0.0, retention=1.01),
-            _row("b", unchanged=1.0, forgetting=0.02, retention=1.05),     # unsafe: 2 % forgetting
-            _row("c", unchanged=0.95, forgetting=0.005, retention=1.0)]
-    assert simple_rule(rows).host_id == "c"
-    rows[2].features[4] = 0.99
-    assert simple_rule(rows) is None            # the best safe host must keep >= 100 % on the sample
-    assert simple_rule([_row("b", forgetting=0.5)]) is None
+def test_simple_rule_host():
+    rows = [_row("a", unchanged=0.9, forgetting=0.0), _row("b", unchanged=1.0, forgetting=0.02),   # b unsafe
+            _row("c", unchanged=0.95, forgetting=0.005)]
+    assert simple_rule_host(rows).host_id == "c"
+    assert simple_rule_host([_row("b", forgetting=0.5)]) is None
 
 
 # ---------------------------------------------------------------------------------------- 3. the model
 def _training_rows():
-    """Two hosts per task; the truth is the sample shifted: retention -0.03, forgetting +0.02."""
+    """Fragile hosts (answers change, sample forgetting > 0) forget beyond the bar on the remaining
+    examples; robust ones do not."""
     rows = []
     for i, task in enumerate(["t1", "t2", "t3", "t4", "t5", "t6"]):
-        for j, host in enumerate(["h1", "h2"]):
-            ret, fg = 0.95 + 0.02 * i + 0.01 * j, 0.004 * (i + j)
-            rows.append(_row(host, task=task, host_tasks=[f"o{j}"], unchanged=0.5 + 0.05 * i + 0.2 * j,
-                             forgetting=fg, retention=ret, words=(0.5 + 0.1 * j, 0.3 + 0.1 * i),
-                             true=(ret - 0.03, fg + 0.02)))
+        for j, host in enumerate(["robust", "fragile", "mid"]):
+            unchanged = (0.95, 0.4, 0.7)[j] + 0.01 * i
+            sample_fg = (0.0, 0.06, 0.02)[j] + 0.002 * i
+            true = (0.0, 0.08, 0.005 if i % 2 else 0.03)[j]
+            rows.append(_row(host, task=task, host_tasks=[f"o{j}"], unchanged=unchanged, forgetting=sample_fg,
+                             words=((0.7, 2.5, 1.5)[j] + 0.01 * i, (1.0, 0.0, 0.5)[j]), true=true))
     return rows
 
 
-def test_the_model_learns_the_correction_and_chooses_the_host_first(tmp_path):
+def test_the_forgetting_model_ranks_robust_hosts_first(tmp_path):
     rows = _training_rows()
-    model = SampleCorrectionModel().fit(rows, Holdout().folds(rows), run_mode="dummy")
+    model = ForgettingModel().fit(rows, Holdout().folds(rows), run_mode="dummy")
     assert model.lam in model.lambdas and model.cv["folds"] == 6
-    pred = model.predict(rows)
-    assert pred[:, 0] == pytest.approx([r.sample_retention - 0.03 for r in rows], abs=1e-3)
-    assert pred[:, 1] == pytest.approx([r.sample_forgetting + 0.02 for r in rows], abs=1e-3)
-    # host first: the lowest predicted forgetting wins, whatever its retention
-    choice = model.choose([_row("safe", forgetting=-0.02, retention=0.99, unchanged=0.6),
-                           _row("fragile", forgetting=0.05, retention=1.2, unchanged=0.6)])
-    assert choice.host_id == "safe"
-    s_ret, s_fg = model.sigma
-    expected = phi((0.99 - 0.03 - 0.98) / s_ret) * phi((0.01 - 0.0) / s_fg)
-    assert choice.p_acceptable == pytest.approx(expected, rel=1e-3)
-    assert choice.fuse == (expected >= 0.5)
-    # persistence, with the run-mode and schema guards
+    assert model.cv["brier"][model.lam] < model.cv["brier_base_rate"]
+    p = dict(zip([r.host_id for r in rows[:3]], model.p_forgetting_ok(rows[:3])))
+    assert p["robust"] > 0.5 > p["fragile"]
+    best, prob = model.choose([_row("x", unchanged=0.4, forgetting=0.07, words=(2.5, 0.0)),
+                               _row("y", unchanged=0.97, forgetting=0.0)])
+    assert best.host_id == "y" and prob == pytest.approx(max(model.p_forgetting_ok([best])))
     path = model.save(tmp_path / "sample_model.json")
-    again = SampleCorrectionModel.load(path, expected_run_mode="dummy")
-    assert again.predict(rows) == pytest.approx(pred)
+    again = ForgettingModel.load(path, expected_run_mode="dummy")
+    assert again.p_forgetting_ok(rows) == pytest.approx(model.p_forgetting_ok(rows))
     with pytest.raises(PreconditionError):
-        SampleCorrectionModel.load(path, expected_run_mode="actual")
+        ForgettingModel.load(path, expected_run_mode="actual")
     payload = json.loads(path.read_text())
     with pytest.raises(PreconditionError):
-        SampleCorrectionModel.from_dict({**payload, "features": list(SAMPLE_FEATURES[:4])})
+        ForgettingModel.from_dict({**payload, "features": list(SAMPLE_FEATURES[:3])})
 
 
-def test_inputs_are_clipped_and_targets_required():
+def test_the_model_needs_both_outcomes_and_clips_inputs():
     rows = _training_rows()
-    model = SampleCorrectionModel().fit(rows, Holdout().folds(rows), run_mode="dummy")
-    far = _row("far", words=(1e6, 1e6))     # 'many SD out' cannot move the prediction beyond 3 SD
-    near = _row("near", words=(1e3, 1e3))
-    assert model.predict([far]) == pytest.approx(model.predict([near]))
+    model = ForgettingModel().fit(rows, Holdout().folds(rows), run_mode="dummy")
+    far, near = _row("far", words=(1e6, 1e6)), _row("near", words=(1e3, 1e3))
+    assert model.p_forgetting_ok([far]) == pytest.approx(model.p_forgetting_ok([near]))
+    with pytest.raises(PreconditionError):            # every row on one side of the bar
+        ForgettingModel().fit([_row(h, unchanged=u, true=0.0) for h, u in zip("abcd", (0.1, 0.5, 0.7, 0.9))], [],
+                              run_mode="dummy")
     with pytest.raises(ValueError):
-        SampleCorrectionModel().fit([_row("x", unchanged=0.2), _row("y", unchanged=0.9)], [], run_mode="dummy")
+        ForgettingModel().fit([_row(h, unchanged=u) for h, u in zip("abcd", (0.1, 0.5, 0.7, 0.9))], [], run_mode="dummy")
 
 
 def test_both_roles_folds_leave_the_held_out_task_out_as_host():
-    rows = [_row("h", task="a", host_tasks=["b"], true=(1, 0)), _row("h", task="b", host_tasks=["a"], true=(1, 0)),
-            _row("h", task="c", host_tasks=["a"], true=(1, 0)), _row("h", task="c", host_tasks=["d"], true=(1, 0))]
+    rows = [_row("h", task="a", host_tasks=["b"], true=0.0), _row("h", task="b", host_tasks=["a"], true=0.0),
+            _row("h", task="c", host_tasks=["a"], true=0.0), _row("h", task="c", host_tasks=["d"], true=0.0)]
     folds = {g: (train, test) for g, train, test in Holdout("both_roles").folds(rows)}
     train, test = folds["a"]
     assert [r.task_id for r in test] == ["a"] and all("a" not in r.host_tasks for r in train)
@@ -135,10 +144,13 @@ def _cfg(**full_study):
 def test_config_switch():
     assert FullStudyConfig.from_config(_cfg(), lora_learning_rate=1e-4).fuse_step == "utility_network"
     full = FullStudyConfig.from_config(_cfg(fuse_step="sample_correction",
-                                            sample_step={"examples": 16, "hosts": 3, "threshold": 0.6}),
+                                            sample_step={"examples": 16, "new_task_examples": 64, "hosts": 3,
+                                                         "threshold": 0.6, "bootstrap": 100}),
                                        lora_learning_rate=1e-4)
-    assert (full.fuse_step, full.sample_examples, full.sample_hosts, full.sample_threshold) == \
-        ("sample_correction", 16, 3, 0.6)
+    assert (full.fuse_step, full.sample_examples, full.sample_new_examples, full.sample_hosts, full.sample_threshold,
+            full.sample_bootstrap) == ("sample_correction", 16, 64, 3, 0.6, 100)
+    defaults = FullStudyConfig.from_config(_cfg(fuse_step="sample_correction"), lora_learning_rate=1e-4)
+    assert (defaults.sample_examples, defaults.sample_new_examples, defaults.sample_threshold) == (32, 128, 0.5)
     with pytest.raises(PreconditionError):
         FullStudyConfig.from_config(_cfg(fuse_step="guess"), lora_learning_rate=1e-4)
     policies = list(_cfg().section("full_study")["policies"]) + ["sample_rule"]
@@ -172,12 +184,24 @@ def _entry(adapter_id, tasks):
                                  metadata=types.SimpleNamespace(tasks_served=list(tasks)))
 
 
-def _stub(*, fuse_step="sample_correction", model=None, rows=None):
+class _FixedModel:
+    """P(forgetting ok) by host id."""
+
+    def __init__(self, p):
+        self.p = p
+
+    def choose(self, rows):
+        best = max(rows, key=lambda r: (self.p[r.host_id], r.host_id))
+        return best, self.p[best.host_id]
+
+
+def _stub(*, fuse_step="sample_correction", model=None, rows=None, retention=None):
     stub = types.SimpleNamespace()
     stub.full = types.SimpleNamespace(fuse_step=fuse_step, equivalence=criteria.EQUIVALENCE,
-                                      forgetting=criteria.FORGETTING, sample_examples=2, sample_hosts=None)
+                                      forgetting=criteria.FORGETTING, sample_examples=2, sample_new_examples=4,
+                                      sample_hosts=None, sample_threshold=0.5)
     stub.cfg = types.SimpleNamespace(get=lambda key, default=None: default,
-                                     run_mode=types.SimpleNamespace(value="dummy"))
+                                     run_mode=types.SimpleNamespace(value="dummy"), seed=1)
     stub.models = {"amaun": None, "amaun_v0": None}
     stub.reuse_gate = None
     stub.sample_model = model
@@ -188,19 +212,20 @@ def _stub(*, fuse_step="sample_correction", model=None, rows=None):
     stub.probes = lambda task_id, candidates: {
         "backbone": {"loss": 2.0, "score": 0.1},
         "candidates": {e.adapter_id: {"loss": 1.0, "score": 0.9} for e in candidates}, "gate_features": {}}
+    stub.checked = []
 
     def sample(task_id, temp_delta, candidates, probes):
         if rows is None:
             raise AssertionError("the registered fuse step must not sample")
         return rows, {r.host_id: (f"fused-{r.host_id}", {"wall_seconds": 0.0}) for r in rows}
+
+    def new_task(task_id, temp_delta, host, fused):
+        stub.checked.append(host)
+        r, se = retention[host]
+        return {"host_id": host, "retention": r, "se": se, "p_retention_ok": phi((r - 0.98) / se), "examples": 4}
     stub._sample_candidates = sample
+    stub._new_task_check = new_task
     return stub
-
-
-def _identity_model(sigma=(0.02, 0.01)):
-    """No correction: the prediction is the sample itself."""
-    return SampleCorrectionModel(keep=[True] * 5, mu=[0.0] * 5, sd=[1.0] * 5, weights=[[0.0, 0.0]] * 5,
-                                 intercept=[0.0, 0.0], sigma=list(sigma), lam=1.0, run_mode="dummy")
 
 
 def _decide(stub, policies=("amaun", "sample_rule")):
@@ -209,30 +234,41 @@ def _decide(stub, policies=("amaun", "sample_rule")):
                             policies=list(policies), log_as="pytest")
 
 
-def test_decide_fuses_into_the_robust_host():
-    rows = [_row("A", unchanged=0.2, forgetting=0.08, retention=1.05),     # fragile
-            _row("B", unchanged=1.0, forgetting=0.0, retention=1.02)]      # robust
-    out = _decide(_stub(model=_identity_model(), rows=rows))
+ROWS = [_row("A", unchanged=0.2, forgetting=0.08), _row("B", unchanged=1.0, forgetting=0.0)]
+
+
+def test_decide_fuses_into_the_robust_host_when_the_new_task_holds():
+    stub = _stub(model=_FixedModel({"A": 0.1, "B": 0.9}), rows=ROWS, retention={"B": (1.02, 0.02)})
+    out = _decide(stub)
     amaun = out["decisions"]["amaun"]
     assert amaun["option"] == "FUSE:B" and amaun["fuse_step"] == "sample_correction"
     assert out["decisions"]["sample_rule"]["option"] == "FUSE:B"
     choice = out["sample"]["choice"]
-    assert choice["host_id"] == "B"
-    assert choice["p_acceptable"] == pytest.approx(phi(2.0) * phi(1.0))
+    assert choice["host_id"] == "B" and choice["p_acceptable"] == pytest.approx(0.9 * phi(2.0))
+    assert stub.checked == ["B"]               # the new task is sampled on the chosen host only, once
     assert set(out["sampled_fusions"]) == {"A", "B"} and out["timing"]["n_sampled_hosts"] == 2
     json.dumps({k: v for k, v in out.items() if k != "sampled_fusions"})     # the rest is JSON
 
 
-def test_decide_creates_when_the_sample_says_the_new_task_drops():
-    rows = [_row("A", forgetting=0.08), _row("B", forgetting=0.0, retention=0.90)]
-    out = _decide(_stub(model=_identity_model(), rows=rows))
+def test_decide_creates_when_the_new_task_drops_on_the_chosen_host():
+    stub = _stub(model=_FixedModel({"A": 0.1, "B": 0.9}), rows=ROWS, retention={"B": (0.93, 0.02)})
+    out = _decide(stub)
     assert out["decisions"]["amaun"]["option"] == criteria.CREATE
-    assert out["decisions"]["sample_rule"]["option"] == criteria.CREATE
+    assert out["decisions"]["sample_rule"]["option"] == criteria.CREATE       # retention < 100 %
+
+
+def test_the_rule_and_the_model_can_pick_different_hosts():
+    stub = _stub(model=_FixedModel({"A": 0.95, "B": 0.9}), rows=[_row("A", unchanged=0.9, forgetting=0.0),
+                                                                    _row("B", unchanged=1.0, forgetting=0.0)],
+                 retention={"A": (1.03, 0.01), "B": (1.01, 0.01)})
+    out = _decide(stub)
+    assert out["decisions"]["amaun"]["option"] == "FUSE:A"
+    assert out["decisions"]["sample_rule"]["option"] == "FUSE:B"      # fewest changed answers
+    assert sorted(stub.checked) == ["A", "B"]
 
 
 def test_decide_without_a_fitted_model_falls_back_and_registered_step_never_samples():
-    rows = [_row("B")]
-    out = _decide(_stub(model=None, rows=rows))
+    out = _decide(_stub(model=None, rows=ROWS, retention={"B": (1.0, 0.01)}))
     assert "sample-correction model not fitted" in out["decisions"]["amaun"]["fallback"]
     out = _decide(_stub(fuse_step="utility_network", rows=None), policies=("amaun",))
     assert "utility network not fitted" in out["decisions"]["amaun"]["fallback"]
@@ -240,15 +276,15 @@ def test_decide_without_a_fitted_model_falls_back_and_registered_step_never_samp
 
 
 # ---------------------------------------------------------------------------------------- 6. sampling
-def test_sample_candidates_measures_the_five_features(monkeypatch):
+def test_sample_candidates_measures_the_four_features(monkeypatch):
     monkeypatch.setattr(fs, "cleanup", lambda device: None)
-    scores = {("fused", "new"): 0.9, ("temp", "new"): 1.0, ("alone", "ta"): 0.8, ("fused", "ta"): 0.6}
+    scores = {("alone", "ta"): 0.8, ("fused", "ta"): 0.6}
     answers = {("alone", "ta"): ["pos", "neg"], ("fused", "ta"): ["pos", "a long answer"]}
     stub = types.SimpleNamespace(
         full=types.SimpleNamespace(sample_examples=2, sample_hosts=None), selected="variant",
         tasks={"new": None, "ta": None, "tb": None}, backbone=types.SimpleNamespace(device="cpu"),
         interval_scale=lambda task: False)
-    fused_calls = []
+    fused_calls, measured = [], []
 
     def fuse(variant, entry, temp, task_id, fused_id):
         fused_calls.append(fused_id)
@@ -257,23 +293,41 @@ def test_sample_candidates_measures_the_five_features(monkeypatch):
     def kind(delta):
         return {"fused-delta": "fused", "temp": "temp"}.get(delta, "alone")
 
-    stub._fuse_with = fuse
-    stub._measure = lambda delta, task, *, split, n, label: {
-        "primary_score": scores[(kind(delta), task)], "key": (kind(delta), task), "n": n, "split": split}
+    def measure(delta, task, *, split, n, label):
+        measured.append((kind(delta), task))
+        return {"primary_score": scores[(kind(delta), task)], "key": (kind(delta), task)}
+
+    stub._fuse_with, stub._measure = fuse, measure
     stub._record_answers = lambda record: answers[record["key"]]
     rows, fused = FullStudy._sample_candidates(stub, "new", "temp", [_entry("A", ["ta"])],
                                                {"candidates": {"A": {"loss": 1.0}}, "backbone": {"loss": 2.0}})
     (row,) = rows
     assert fused_calls == ["sample-new-into-A"] and set(fused) == {"A"}
-    assert row.features == pytest.approx([*host_features(["pos", "neg"]), 0.5, 0.25, 0.9])
-    # sample_hosts: only the best by probe-loss gain is fused
-    stub.full.sample_hosts = 1
+    assert row.features == pytest.approx([*host_features(["pos", "neg"]), 0.5, 0.25])
+    assert all(task != "new" for _, task in measured)          # no new-task sample for every host
+    stub.full.sample_hosts = 1                                 # only the best by probe-loss gain is fused
     fused_calls.clear()
     probes = {"candidates": {"A": {"loss": 1.5}, "B": {"loss": 0.5}}, "backbone": {"loss": 2.0}}
     scores.update({("alone", "tb"): 0.8, ("fused", "tb"): 0.8})
     answers.update({("alone", "tb"): ["x"], ("fused", "tb"): ["x"]})
     rows, _ = FullStudy._sample_candidates(stub, "new", "temp", [_entry("A", ["ta"]), _entry("B", ["tb"])], probes)
     assert [r.host_id for r in rows] == ["B"] and fused_calls == ["sample-new-into-B"]
+
+
+def test_new_task_check_measures_the_chosen_host_on_its_own_sample():
+    calls = []
+    per = {"fused": [1.0, 1.0, 0.0, 1.0], "temp": [1.0, 1.0, 1.0, 1.0]}
+    stub = types.SimpleNamespace(full=types.SimpleNamespace(sample_new_examples=4, sample_bootstrap=50,
+                                                            equivalence=criteria.EQUIVALENCE),
+                                 cfg=types.SimpleNamespace(seed=1), interval_scale=lambda task: False)
+
+    def measure(delta, task, *, split, n, label):
+        calls.append((delta, task, split, n))
+        return {"per_example_primary": per["fused" if delta == "F" else "temp"]}
+    stub._measure = measure
+    out = FullStudy._new_task_check(stub, "new", "temp", "B", "F")
+    assert out["host_id"] == "B" and out["retention"] == pytest.approx(0.75) and out["examples"] == 4
+    assert {c[3] for c in calls} == {4} and {c[2] for c in calls} == {fs.SplitName.SUPPORT}
 
 
 def test_phase3_training_rows_from_stored_predictions(tmp_path):
@@ -291,13 +345,10 @@ def test_phase3_training_rows_from_stored_predictions(tmp_path):
     stub = types.SimpleNamespace(
         predictions_dir=tmp_path, cfg=types.SimpleNamespace(seed=1234),
         full=types.SimpleNamespace(sample_examples=2),
-        tasks={"tn": types.SimpleNamespace(primary_score="exact_match"),
-               "to": types.SimpleNamespace(primary_score="exact_match")})
-    stub._read_predictions = types.MethodType(FullStudy._read_predictions, stub)
-    stub._first_predictions = types.MethodType(FullStudy._first_predictions, stub)
-    stub._sample_split = types.MethodType(FullStudy._sample_split, stub)
+        tasks={t: types.SimpleNamespace(primary_score="exact_match") for t in ("tn", "to", "tx")})
+    for name in ("_read_predictions", "_first_predictions", "_sample_split"):
+        setattr(stub, name, types.MethodType(getattr(FullStudy, name), stub))
     stub.selected = types.SimpleNamespace(name="S-e")
-    stub.tasks["tx"] = types.SimpleNamespace(primary_score="exact_match")
     m = {"new_adapter": "seed-n", "old_adapter": "seed-o", "new_task": "tn", "old_task": "to",
          "measured_validation": {}}
     missing = {**m, "old_adapter": "seed-missing"}
@@ -318,15 +369,14 @@ def test_phase3_training_rows_from_stored_predictions(tmp_path):
     assert [r.task_id for r in rows] == ["tn", "to", "tx"] and len(skipped) == 1
     assert rows[2].host_tasks == ("to", "tn")
     row = rows[0]
-    sample_new, rest_new = FullStudy._sample_split(stub, "tn", ["e0", "e1", "e2", "e3"])
+    _, rest_new = FullStudy._sample_split(stub, "tn", ["e0", "e1", "e2", "e3"])
     fused_new = {"e0": 1.0, "e1": 1.0, "e2": 0.0, "e3": 1.0}
-    assert row.sample_retention == pytest.approx(sum(fused_new[i] for i in sample_new) / 2)
     assert row.retention == pytest.approx(sum(fused_new[i] for i in rest_new) / 2)
     sample_old, rest_old = FullStudy._sample_split(stub, "to", ["e0", "e1", "e2", "e3"])
     fused_old = {"e0": 1.0, "e1": 0.0, "e2": 1.0, "e3": 1.0}     # the host alone scores 1.0 on all four
     assert row.sample_forgetting == pytest.approx(1.0 - sum(fused_old[i] for i in sample_old) / len(sample_old))
     assert row.forgetting == pytest.approx(1.0 - sum(fused_old[i] for i in rest_old) / len(rest_old))
-    assert row.host_tasks == ("to",)
+    assert row.host_tasks == ("to",) and len(row.features) == 4
 
 
 # ---------------------------------------------------------------------------------------- 7. reuse

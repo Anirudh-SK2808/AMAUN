@@ -78,7 +78,8 @@ from amaun.fusion.optimize import run_fusion_kd
 from amaun.manager.bootstrap import _loss_to_score, _validation_loss
 from amaun.manager.decision import Thresholds
 from amaun.manager.retrieval import score_candidates
-from amaun.manager.sample_utility import SampleCorrectionModel, SampleRow, host_features, simple_rule, unchanged_share
+from amaun.manager.sample_utility import (ForgettingModel, SampleRow, host_features, p_acceptable, retention_check,
+                                          simple_rule_host, unchanged_share)
 from amaun.manager.reuse_gate import GateExample, ReuseGate, ReuseGateConfig
 from amaun.utils.atomic import atomic_write_text
 from amaun.manager.targets import SupervisionExample, SupervisionSet, measure_outcome_targets
@@ -196,9 +197,11 @@ class FullStudyConfig:
     reuse_gate_draws: int = 0                                     # C4: K independent SUPPORT draws
     # ---- D-042: the fuse step; absent = the registered step ------------------------------------
     fuse_step: str = "utility_network"
-    sample_examples: int = 32           # SUPPORT examples per task in a fused host's sample
+    sample_examples: int = 32           # SUPPORT examples per served task in each fused host's old-task sample
+    sample_new_examples: int = 128      # SUPPORT examples of the new task, on the chosen host only
     sample_hosts: int | None = None     # None: sample every candidate; k: the k best by probe-loss gain
-    sample_threshold: float = 0.5       # FUSE when P(acceptable) >= this
+    sample_threshold: float = 0.5       # FUSE when P(forgetting ok) x P(retention ok) >= this
+    sample_bootstrap: int = 400         # paired-bootstrap resamples for the new task's retention SE
 
     @classmethod
     def from_config(cls, cfg: ResolvedConfig, *, lora_learning_rate: float) -> "FullStudyConfig":
@@ -258,8 +261,10 @@ class FullStudyConfig:
             reuse_gate_draws=int(section.get("reuse_gate_draws", 0)),
             fuse_step=fuse_step,
             sample_examples=int(sample.get("examples", 32)),
+            sample_new_examples=int(sample.get("new_task_examples", 128)),
             sample_hosts=None if sample.get("hosts") is None else int(sample["hosts"]),
             sample_threshold=float(sample.get("threshold", 0.5)),
+            sample_bootstrap=int(sample.get("bootstrap", 400)),
         )
 
     def variant(self, name: str) -> FusionVariant:
@@ -329,8 +334,8 @@ class FullStudy(DecisionStudy):
         #: Frozen utility models by policy family: "amaun" (the D-029 selection, or the first-fit
         #: network without ``full_study.utility_models``) and "amaun_v0" (the first-fit network).
         self.models: dict[str, UtilityModel | None] = {"amaun": None, "amaun_v0": None}
-        #: D-042: the sample-correction model (``fuse_step: sample_correction``), fitted in Phase 4.
-        self.sample_model: SampleCorrectionModel | None = None
+        #: D-042: the forgetting model (``fuse_step: sample_correction``), fitted in Phase 4.
+        self.sample_model: ForgettingModel | None = None
         #: D-042: fused adapters a Phase 5 decision sampled, reused when the same option is measured.
         self._sampled_fusions: dict[str, tuple[AdapterDelta, dict[str, Any]]] = {}
         self.reuse_gate = None
@@ -1240,7 +1245,7 @@ class FullStudy(DecisionStudy):
                        "fixed_rule_threshold": fixed.get("threshold"), "reuse_gate_trained": gate.trained}
         if sample_report is not None:
             summary["sample_model"] = {k: sample_report.get(k) for k in ("fitted", "reason", "n_rows", "skipped",
-                                                                          "lambda", "sigma")}
+                                                                          "lambda", "brier", "brier_base_rate")}
         return summary
 
     def holdout(self) -> Holdout:
@@ -1274,7 +1279,7 @@ class FullStudy(DecisionStudy):
         fixed = paths / "fixed_rule_threshold.json"
         self.fixed_rule_threshold = json.loads(fixed.read_text()) if fixed.exists() else {"threshold": None}
         sample = paths / "sample_model.json"
-        self.sample_model = (SampleCorrectionModel.load(sample, expected_run_mode=mode)
+        self.sample_model = (ForgettingModel.load(sample, expected_run_mode=mode)
                              if self.full.fuse_step == SAMPLE_STEP and sample.exists() else None)
 
     # -- D-042: the sample-correction fuse step ------------------------------------
@@ -1375,44 +1380,43 @@ class FullStudy(DecisionStudy):
                                                       zero_shot(t, r_old, zs_full.get(t))))
                     unchanged.append(unchanged_share([alone[i][0] for i in s_old], [fused[i][0] for i in s_old]))
                     answers += [alone[i][0] for i in s_old]
-                if not s_new or not r_new:
-                    raise ValueError(f"task {t_new}: empty sample or remainder")
-                retention_s = criteria.task_retention(score(fused_new, s_new, metric_new), score(alone_new, s_new, metric_new),
-                                                      zero_shot(t_new, s_new, zs_full.get(t_new)))
+                if not r_new:
+                    raise ValueError(f"task {t_new}: empty remainder")
                 retention_r = criteria.task_retention(score(fused_new, r_new, metric_new), score(alone_new, r_new, metric_new),
                                                       zero_shot(t_new, r_new, zs_full.get(t_new)))
                 rows.append(SampleRow(task_id=t_new, host_id=old_id, host_tasks=tuple(old_tasks),
-                                      features=[*host_features(answers), min(unchanged), max(drops_s), retention_s],
-                                      retention=retention_r, forgetting=max(drops_r)))
+                                      features=[*host_features(answers), min(unchanged), max(drops_s)],
+                                      forgetting=max(drops_r), retention=retention_r))
             except (KeyError, ValueError, ZeroDivisionError) as exc:
                 skipped.append({"pair": pair, "reason": f"{type(exc).__name__}: {exc}"})
         return rows, skipped
 
     def _fit_sample_model(self, measurements: Sequence[Mapping[str, Any]], paths: Path) -> dict[str, Any]:
-        """D-042: fit the sample-correction model on Phase 3 and save it (``sample_model.json``)."""
+        """D-042: fit the forgetting model on Phase 3 and save it (``sample_model.json``)."""
         rows, skipped = self._sample_training_rows(measurements)
         report: dict[str, Any] = {"n_rows": len(rows), "skipped": len(skipped), "skipped_pairs": skipped[:20],
                                   "sample_examples": self.full.sample_examples, "holdout": self.holdout().mode}
         target = paths / "sample_model.json"
         try:
-            model = SampleCorrectionModel(threshold=self.full.sample_threshold, equivalence=self.full.equivalence,
-                                          forgetting_bar=self.full.forgetting)
+            model = ForgettingModel(forgetting_bar=self.full.forgetting)
             model.fit(rows, self.holdout().folds(rows), run_mode=self.cfg.run_mode.value)
         except PreconditionError as exc:
             if target.exists():
                 target.unlink()
-            log.warning("D-042 sample-correction model not fitted: %s", exc)
+            log.warning("D-042 forgetting model not fitted: %s", exc)
             return {**report, "fitted": False, "reason": str(exc)}
         model.save(target)
-        log.info("D-042 sample-correction model: %d rows (%d skipped), lambda %s, sigma %s",
-                 len(rows), len(skipped), model.lam, model.sigma)
-        return {**report, "fitted": True, "reason": None, "lambda": model.lam, "sigma": model.sigma,
+        log.info("D-042 forgetting model: %d rows (%d skipped), lambda %s, out-of-fold Brier %.3f (base rate %.3f)",
+                 len(rows), len(skipped), model.lam, model.cv["brier"][model.lam], model.cv["brier_base_rate"])
+        return {**report, "fitted": True, "reason": None, "lambda": model.lam,
+                "brier": model.cv["brier"][model.lam], "brier_base_rate": model.cv["brier_base_rate"],
                 "model": model.as_dict()}
 
     def _sample_candidates(self, task_id: str, temp_delta: AdapterDelta, candidates: Sequence[AdapterEntry],
                            probes: Mapping[str, Any]) -> tuple[list[SampleRow], dict[str, tuple[AdapterDelta, dict]]]:
-        """D-042 2(a)-(b): fuse ``temp_delta`` into each sampled host and measure the five features on
-        SUPPORT.  Returns the rows and the fused adapters (kept for reuse, never checkpointed)."""
+        """D-042: fuse ``temp_delta`` into each sampled host and measure the four features on a SUPPORT
+        sample of each task the host serves.  Returns the rows and the fused adapters (kept for reuse,
+        never checkpointed).  The new task is sampled later, on the chosen host only."""
         k = self.full.sample_examples
         hosts = list(candidates)
         if self.full.sample_hosts is not None:
@@ -1425,8 +1429,6 @@ class FullStudy(DecisionStudy):
                 return None
             return self._measure(None, task, split=SplitName.SUPPORT, n=k, label=label)["primary_score"]
 
-        reference = self._measure(temp_delta, task_id, split=SplitName.SUPPORT, n=k, label=f"sample:{task_id}:temp")
-        zs_new = zero_shot(task_id, f"sample:backbone:{task_id}")
         rows: list[SampleRow] = []
         fused_by_host: dict[str, tuple[AdapterDelta, dict]] = {}
         for entry in hosts:
@@ -1436,7 +1438,6 @@ class FullStudy(DecisionStudy):
                 log.warning("D-042: host %s serves no known task; not sampled", host)
                 continue
             fused, fusion = self._fuse_with(self.selected, entry, temp_delta, task_id, f"sample-{task_id}-into-{host}")
-            new = self._measure(fused, task_id, split=SplitName.SUPPORT, n=k, label=f"sample:{task_id}:{host}:new")
             drops, unchanged, answers = [], [], []
             for t in served:
                 alone = self._measure(entry.delta, t, split=SplitName.SUPPORT, n=k, label=f"sample:host:{host}:{t}")
@@ -1446,12 +1447,30 @@ class FullStudy(DecisionStudy):
                 alone_answers = self._record_answers(alone)
                 unchanged.append(unchanged_share(alone_answers, self._record_answers(post)))
                 answers += alone_answers
-            retention = criteria.task_retention(new["primary_score"], reference["primary_score"], zs_new)
             rows.append(SampleRow(task_id=task_id, host_id=host, host_tasks=tuple(served),
-                                  features=[*host_features(answers), min(unchanged), max(drops), retention]))
+                                  features=[*host_features(answers), min(unchanged), max(drops)]))
             fused_by_host[host] = (fused, fusion)
             cleanup(self.backbone.device)
         return rows, fused_by_host
+
+    def _new_task_check(self, task_id: str, temp_delta: AdapterDelta, host: str, fused: AdapterDelta) -> dict[str, Any]:
+        """D-042: the new task's retention on one fused host -- ``sample_new_examples`` SUPPORT examples
+        with the fused and with the temporary adapter (and the backbone, on an interval-scale metric),
+        P(retention >= the bar) from the paired-bootstrap standard error."""
+        n = self.full.sample_new_examples
+
+        def per_example(delta: AdapterDelta | None, label: str) -> list[float]:
+            values = self._measure(delta, task_id, split=SplitName.SUPPORT, n=n, label=label)["per_example_primary"]
+            if any(v is None for v in values):
+                raise PreconditionError(f"{label}: a per-example score is missing")
+            return [float(v) for v in values]
+
+        zs = per_example(None, f"sample:backbone:{task_id}:new{n}") if self.interval_scale(task_id) else None
+        check = retention_check(per_example(fused, f"sample:{task_id}:{host}:new{n}"),
+                                per_example(temp_delta, f"sample:{task_id}:temp:new{n}"), zs,
+                                resamples=self.full.sample_bootstrap, seed=f"d042:{self.cfg.seed}:{task_id}:{host}",
+                                equivalence=self.full.equivalence)
+        return {"host_id": host, **check}
 
     # -- decisions (phases 5 and 6) -------------------------------------------------
     @staticmethod
@@ -1548,11 +1567,31 @@ class FullStudy(DecisionStudy):
         if self.full.fuse_step == SAMPLE_STEP and any(p in (*SAMPLE_POLICIES, "sample_rule") for p in policies):
             sample_started = time.perf_counter()
             sample_rows, sampled = self._sample_candidates(task_id, temp_delta, candidates, probes)
-            choice = self.sample_model.choose(sample_rows) if self.sample_model is not None else None
-            rule_row = simple_rule(sample_rows, forgetting=self.full.forgetting)
-            sample = {"rows": [r.as_dict() for r in sample_rows], "choice": choice.as_dict() if choice else None,
-                      "rule_host": rule_row.host_id if rule_row else None,
-                      "model_fitted": self.sample_model is not None, "examples": self.full.sample_examples}
+            checks: dict[str, dict[str, Any]] = {}
+
+            def new_task(host: str) -> dict[str, Any]:
+                if host not in checks:
+                    checks[host] = self._new_task_check(task_id, temp_delta, host, sampled[host][0])
+                return checks[host]
+
+            choice = None
+            if self.sample_model is not None and sample_rows and any(p in SAMPLE_POLICIES for p in policies):
+                row, p_forgetting = self.sample_model.choose(sample_rows)
+                check = new_task(row.host_id)
+                p_acc = p_acceptable(p_forgetting, check["p_retention_ok"])
+                choice = {"host_id": row.host_id, "p_forgetting_ok": p_forgetting,
+                          "p_retention_ok": check["p_retention_ok"], "p_acceptable": p_acc,
+                          "retention": check["retention"], "retention_se": check["se"],
+                          "forgetting": row.sample_forgetting, "threshold": self.full.sample_threshold,
+                          "fuse": p_acc >= self.full.sample_threshold}
+            rule_row = simple_rule_host(sample_rows, forgetting=self.full.forgetting)
+            rule_host = None
+            if rule_row is not None and "sample_rule" in policies:
+                rule_host = rule_row.host_id if criteria.at_least(new_task(rule_row.host_id)["retention"], 1.0) else None
+            sample = {"rows": [r.as_dict() for r in sample_rows], "choice": choice, "rule_host": rule_host,
+                      "rule_candidate": rule_row.host_id if rule_row else None, "new_task_checks": checks,
+                      "model_fitted": self.sample_model is not None, "examples": self.full.sample_examples,
+                      "new_task_examples": self.full.sample_new_examples}
             timing["sample_seconds"] = time.perf_counter() - sample_started
             timing["n_sampled_hosts"] = len(sample_rows)
         margin = float(self.cfg.get("manager.reuse_prescreen_margin", 0.0))
@@ -1580,7 +1619,7 @@ class FullStudy(DecisionStudy):
                 if use_sample:      # D-042: FUSE into the model's host if P(acceptable) >= the threshold
                     choice = sample["choice"]
                     fuse_scores = {choice["host_id"]: choice["p_acceptable"]} if choice else None
-                    fuse_tau = self.sample_model.threshold
+                    fuse_tau = self.full.sample_threshold
                 else:
                     fuse_scores, fuse_tau = scores, frozen.thresholds.tau_u
                 if policy == "amaun_v2":

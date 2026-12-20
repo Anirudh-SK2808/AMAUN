@@ -1723,14 +1723,33 @@ every arrival and was acceptable on 2 of the 4 eligible tasks, fusing into the m
 5. *Noisy label.* An option's acceptability on one random half of the TEST examples agrees with the other
    half 78 % of the time.
 
-Offline pilots on stored per-example predictions (a 32-example sample drawn at random, the decision
-judged on the remaining examples, 10–50 draws; 4 eligible tasks per study; acceptable / share fused):
-registered network 2/4, 100 % (Ministral) and 4/4, 0 % (Study 1); the design below 3.9/4, 12 % and
-4.0/4, 0 %; the same design with a one-hidden-layer network (8 units, Study 1's settings) 3.9/4, 10 % and
-3.7/4, 8 %; the simple rule in 2(g) 3.5/4, 45 % and 3.8/4, 5 %. Not adopted: pooling training pairs
-across backbones (no clear gain, and it would make one run depend on another), a per-example σ (bolder
-and less safe), and early rejection after 16 sample examples (catches 10–16 % of unacceptable hosts,
-saves 6–12 % of the sampling).
+Offline pilots on stored per-example predictions (a sample drawn at random from the stored evaluation
+examples, the decision judged on the remaining examples, 20–50 draws; acceptable / share fused on the
+eligible tasks). First, a ridge correction of the sample's retention and forgetting with one σ per output
+(commit `866556c`): on Ministral's first 6 tasks 3.9/4, 12 %, but on all 12 tasks (8 eligible, 3 decided
+at the reuse/BACKBONE step) it never fused (8.0/8, 0 %). It chose the robust host every time, but its
+P(acceptable) stayed between 0.34 and 0.43: one σ (0.147 for retention, 0.067 for forgetting) is set by
+fragile hosts and noisy long-text tasks and is far wider than the 1 % bar. The registered threshold
+procedure on Phase 3 picked τ = 0.17, which fuses every arrival (6.5/8). The design was then chosen on
+Phase 3 alone (out of fold, both-roles holdout, Brier score):
+
+| P(forgetting ≤ 1 %) | Brier | | P(retention ≥ 98 %) | Brier |
+|---|---|---|---|---|
+| logistic ridge (chosen) | 0.170 | | base rate (constant) | 0.182 |
+| correction, case-dependent σ | 0.207 | | logistic on a 64-example sample | 0.226 |
+| correction, one σ (`866556c`) | 0.223 | | statistical test, sample + remainder SE | 0.230 |
+| base rate (constant) | 0.249 | | correction head (`866556c`) | 0.232 |
+
+On Phase 3's 100–150 validation examples nothing predicts the new-task side better than the base rate,
+so that side is measured on the chosen host with no fitted parameter. Two looks at Ministral's 12 Phase 5
+tasks, agreed with the authors in advance: the logistic model with the Phase 3 base rate for retention
+fused every arrival into a robust host (P(forgetting ok) ≈ 0.85) and was acceptable on 6.6/8 (fewnerd,
+where the new task loses 5–8 %, never); with the 128-example new-task check below, 7.0/8 at 57 % (fewnerd
+fused 10 % of the time), against the simple rule's 7.4/8 at 38 % on the same draws. About a third of
+either rule's fusions are unacceptable on the held-out examples, most of them borderline on the 1 % bar.
+Not adopted: pooling training pairs across backbones (no clear gain, and one run would depend on another),
+early rejection after 16 sample examples (catches 10–16 % of unacceptable hosts, saves 6–12 % of the
+sampling), and the one-hidden-layer network (8 units, Study 1's settings), which tied ridge.
 
 **Decision.**
 1. *Correction.* `FeatureNormalizer.transform` gives z = 0 to a feature whose training standard deviation
@@ -1739,41 +1758,57 @@ saves 6–12 % of the sampling).
 2. *Fuse step* (`full_study.fuse_step: sample_correction`; `utility_network`, the default, keeps the
    registered step):
    1. For each candidate host (every one, or only the `sample_hosts` with the best SUPPORT probe-loss
-      gain when that is set), fuse the temporary adapter into the host with the selected fusion variant.
-      Generate `sample_examples` (32) SUPPORT examples of each task the host serves, with the fused adapter
-      and with the host alone, and of the new task, with the fused and the temporary adapter.
-   2. Five features: the share of the host's sample answers that fusion leaves unchanged (lowest over its
-      tasks), the sample forgetting (largest over its tasks), the new task's sample retention against the
-      temporary adapter (D-027's rules on an interval-scale metric), and two host features from the host's
-      own sample answers: log(1 + mean answer words) and the share of answers of at most 3 words.
-   3. The model is ridge with two outputs: the correction from the sample's retention (clipped to
-      [0.5, 1.5]) and forgetting to the values on the remaining examples. Inputs are z-scored on the
-      training pairs, constant ones dropped, and clipped to [−3, 3]. λ is chosen from {0.1, 1, 10, 100}
-      by the study's task holdout (C5); σ per output is that cross-validation's residual RMSE.
-   4. Training pairs are every Phase 3 pair (seed and fused hosts), from their stored per-example
-      VALIDATION predictions: a 32-example subset of each task, seeded, is the sample and the rest the
-      target. Phase 4 fits the model and saves it to `utility_network/sample_model.json`.
-   5. The host is the candidate with the highest P(forgetting ≤ 1 %). P(acceptable) = P(retention ≥ 98 %)
-      × P(forgetting ≤ 1 %) under each output's Gaussian prediction. FUSE into that host if
-      P(acceptable) ≥ 0.5 (`sample_threshold`), else CREATE.
+      gain when that is set), fuse the temporary adapter into the host with the selected fusion variant
+      and generate `sample_step.examples` (32) SUPPORT examples of each task the host serves, with the
+      fused adapter and with the host alone.
+   2. Four features: log(1 + mean answer words) and the share of answers of at most 3 words (the host's
+      own sample answers), the share of those answers fusion leaves unchanged (lowest over its tasks), and
+      the sample forgetting (largest over its tasks; D-027 on an interval-scale metric).
+   3. The forgetting model is logistic ridge on 1[forgetting ≤ 1 %]: inputs z-scored on the training
+      pairs, constant ones dropped, clipped to [−3, 3]; the penalty from {0.1, 1, 10, 100} by out-of-fold
+      Brier score over the study's task holdout (C5). Training pairs are every Phase 3 pair (seed and fused
+      hosts) from their stored per-example VALIDATION predictions: a seeded 32-example subset of each task
+      is the sample, and the label is the forgetting on the rest. Phase 4 fits it and saves it to
+      `utility_network/sample_model.json`.
+   4. The host is the candidate with the highest P(forgetting ok). On that host alone, generate
+      `sample_step.new_task_examples` (128) SUPPORT examples of the new task with the fused and with the
+      temporary adapter; P(retention ≥ 98 %) = Φ((r − 0.98) / SE), r the sample retention and SE its
+      paired-bootstrap standard error (400 resamples, seeded).
+   5. FUSE into that host if P(forgetting ok) × P(retention ok) ≥ 0.5 (`sample_step.threshold`), else
+      CREATE.
    6. The steps before the fuse step are unchanged (reuse gate, BACKBONE). `amaun_train_first`'s REUSE
-      evidence and `amaun_v0` keep the registered models. `amaun_v2`'s fuse step and the FUSE host of its
-      cap-aware choice use the new model; its prediction for COMPRESSing a stored pair keeps the
-      registered heads (nothing is sampled for stored pairs). The fused adapter the decision sampled is the one Phase 5 measures and Phase 6
-      executes, with no second fusion.
+      evidence and `amaun_v0` keep the registered models. `amaun_v2`'s fuse step uses the new rule, and the
+      FUSE host of its cap-aware choice is the chosen host with its measured sample retention and
+      forgetting; its prediction for COMPRESSing a stored pair keeps the registered heads (nothing is
+      sampled for stored pairs). The fused adapter the decision sampled is the one Phase 5 measures and
+      Phase 6 executes, with no second fusion.
    7. A Phase 5 policy `sample_rule` reports the simple rule on the same samples: among hosts with sample
-      forgetting ≤ 1 %, the one whose answers change least; FUSE if its sample retention ≥ 100 %.
+      forgetting ≤ 1 %, the one whose answers change least; FUSE if the new task's retention on its own
+      128-example sample is at least 100 %.
 3. Reported beside it: the registered network (from the current runs), `amaun_v0` with the correction,
    `sample_rule`, and offline the one-hidden-layer network.
 
-*Test:* `tests/test_d042.py`.
+*Test:* `tests/test_d042.py`, `tests/test_d042_switch.py`; a dummy-tier Study 2 through Phase 6 with the step on, and a registered one switched after Phase 6 and resumed; Ministral's stored
+Phase 3 gives 162 of 162 training rows (λ = 10, out-of-fold Brier 0.168, base rate 0.249).
+
 
 **Consequences.** Ministral's result under this design is post hoc; Gemma's and Qwen's reruns are the
-prospective test. A decision now fuses into every candidate and generates 64 SUPPORT examples per host
-plus 32 for the new task (roughly 5 minutes per decision on Ministral, more where the selected fusion
-variant optimises: Gemma's runs 100 steps per fusion). `sample_hosts` caps that cost. The design changes
-`full_study`, hence the config hash: how the reruns reuse the finished Phases 0–3 is decided before
-deployment.
+prospective test. A decision now fuses into every candidate and generates 32 SUPPORT examples per task the host serves,
+plus 128 of the new task on the chosen host (a few minutes per decision on Ministral, whose fusions take
+about 4 s; Gemma's selected variant runs 100 steps, a median of 10 minutes per fusion). In Phase 5 every
+FUSE option is fused for the oracle anyway and reuses the decision's fusion, so the sampling adds only the
+SUPPORT generations; in the streams `sample_hosts` caps the cost. The design changes
+`full_study`, hence the config hash, which a resume refuses. `scripts/switch_fuse_step.py`
+(`amaun.continual.fuse_step_switch`) switches a stopped run in place: it refuses any config change outside
+`full_study.fuse_step`, `full_study.sample_step` and `full_study.policies`, copies the outputs a rerun
+overwrites (`decision_study/*.json`, `utility_network/`, the checkpoint) to `decision_study/archive/`, removes
+from `--redo-from` (default P4) the phase records, Phase 5's task decisions and the streams of `amaun`,
+`amaun_v2` and `amaun_train_first`, keeps every other unit and cache (Phase 3 pairs, Phase 5's measured
+options and temporary adapters, the other streams and baselines), and records the change in the
+checkpoint. The run then continues with `--resume`. Planned use: Qwen's runs start under the new config;
+Gemma is switched before its Phase 4 (only the hash changes); Ministral, once its run ends, is switched
+from Phase 4, its registered results kept in the archive. On a dummy-tier run switched after Phase 6, the
+resume redid no Phase 5 option and no other stream.
 
 ## Summary
 
@@ -1820,4 +1855,4 @@ deployment.
 | D-039 | Whole-split windows for DBpedia / SQuAD v2, SQuAD v2 rows held by qa removed, middle truncation and label slack for all Study 2 tasks; frozen task embedding, SAPT joint reflection, ELI5 scaling, train-first charge | RESOLVED 2026-12-19 (decided by the authors; all runs restart) | — |
 | D-040 | Phase 2 / Phase 3 units retry after running out of GPU memory (180 s wait, up to 10 times; shared GPUs) | RESOLVED 2026-12-20 (approved by the authors; Gemma restarted in place) | — |
 | D-041 | Out-of-memory retry for up to 8 h, also in Phases 5 and 6; stream state checkpointed as a copy | RESOLVED 2026-12-20 (approved by the authors; both runs restarted in place) | — |
-| D-042 | AMAUN's fuse step decides from a 32-example sample of each fused host (ridge correction model, host first, P(acceptable) ≥ 0.5); `amaun_v0`'s constant features get z = 0 | DRAFT 2026-12-20 (frozen before Gemma/Qwen Phase 5; implemented locally, not deployed) | reruns of AMAUN |
+| D-042 | AMAUN's fuse step decides from samples of the fused hosts (logistic forgetting model chooses the host; 128-example new-task check on it; P(forgetting ok) × P(retention ok) ≥ 0.5); `amaun_v0`'s constant features get z = 0 | DRAFT 2026-12-20 (frozen before Gemma/Qwen Phase 5; not deployed) | reruns of AMAUN |
