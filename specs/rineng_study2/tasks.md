@@ -324,4 +324,9 @@
   from 33 % upstream because only answerable rows leave; TEST, from v2's validation split, keeps 4 rows
   that are also qa TEST rows -- no training on either). Suite: 720 passed (macOS). The D-038 Qwen runs
   of 02:38 (Phase 0 only) are archived (`results/actual/pre-d039-e96961d`); every run restarts.
+- [x] Out-of-memory retry (D-040, 2026-12-20). Another user's recurring job on GPU 1 made Gemma's Phase 3
+  pairs fail in ~10 s each (57 lost across four bursts; Ministral 2). Phase 2 / Phase 3 units (no side
+  effects) now wait 180 s and retry up to 10 times on `torch.OutOfMemoryError`; retries are recorded in
+  the checkpoint state. Gemma restarted in place with its vLLM server kept. *Test:* `tests/test_d040.py`;
+  suite 728 passed (macOS).
 - [x] Authors review D-032; mark `RESOLVED` (2026-12-17).

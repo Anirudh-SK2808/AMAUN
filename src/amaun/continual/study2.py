@@ -450,7 +450,7 @@ class Study2(FullStudy):
                 out["fused_host"] = {"merged": a, "into": b}
                 return out
             try:
-                extra.append(self._unit(key, measure))
+                extra.append(self._unit(key, measure, retry_oom=True))
             except Exception as exc:
                 self.failures.append({"phase": "P3", "unit": key, "error": f"{type(exc).__name__}: {exc}"})
                 log.exception("fused-host supervision pair %s failed", key)

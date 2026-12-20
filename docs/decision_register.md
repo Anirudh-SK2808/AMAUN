@@ -1630,6 +1630,35 @@ keep their host's task embedding and only `MergeCount` / `TasksServed` change af
 1.9 % yes/no targets; `effect_size_d` ignores clustering and the 1-seed caveat is missing from the
 Gemma / Ministral TOST rows of the markdown report (reporting, fixable after the runs).
 
+## D-040 — A Phase 2 or Phase 3 unit that runs out of GPU memory waits and retries
+
+**Status:** `RESOLVED` 2026-12-20 — approved by the authors; deployed to the running Gemma run mid-Phase 3.
+
+**Finding (run host, 2026-12-19/20, commit `154e77d`).** The H100s are shared with other users' containers.
+Another user's job, about 12-16 GiB and a new process each time it starts, repeatedly took GPU 1's
+free memory while Gemma's run needed 0.6-1.1 GiB more (the semantic-divergence probe or a fusion).
+Each such unit raised `torch.OutOfMemoryError`, was logged as a failure in about 10 s, and the loop went
+on, so one burst of a few minutes lost every unit it reached: Gemma lost 9 Phase 3 pairs at 18:51,
+5 at 21:38, and 43 more between 01:13 and 06:15 after a resume had redone the first 14. Ministral lost
+2 (GPU 0). A failed unit is redone only when the run resumes while its phase is unfinished; Phase 3
+is marked done with missing units and Phase 4 fits on what is there, so a burst near a phase's end
+loses units for good.
+
+**Decision.** `FullStudy._unit(..., retry_oom=True)` reruns the unit's computation after an
+out-of-memory error: garbage is collected (the cache the run holds is not released), it waits 180 s,
+and it tries again, up to 10 times (30 minutes; the longest burst seen was 7 minutes). Any other error,
+or the last out-of-memory error, fails the unit as before. Retries per unit are recorded in the
+checkpoint state (`oom_retries`). Used only for units with no side effects: Phase 2's grid units,
+Phase 3's pairs and Study 2's fused-host pairs (each builds its fused adapters in memory and measures
+them). Phases 1, 5, 6 and 7 change saved state part-way through a unit and are unchanged. The constants
+are in the code, not the config, so a resumed run keeps its config hash. *Test:* `tests/test_d040.py`.
+
+**Consequences.** Results are unchanged: a retried unit runs the same computation from the start. Its
+`wall_seconds` covers the successful attempt only, and measurements memoised during a failed attempt
+are reused, so a retried unit's wall time can read short. Gemma s1234 was restarted in place (its vLLM
+server kept) to redo its missing Phase 3 pairs under the retry; Ministral s1234 (Phase 5 by then) picks
+the code up at its next session.
+
 ## Summary
 
 | ID | Topic | Status | Blocks |
@@ -1673,3 +1702,4 @@ Gemma / Ministral TOST rows of the markdown report (reporting, fixable after the
 | D-037 | Second review fixes: InfLoRA memory/device, launcher resume, vLLM export dirs, baseline resume, chunked eval losses, SAPT reflection, federated arm parity, ELI5 in amaun_v2/cap rule/report, B2-B7, baseline parity (AMAUN's init and dropout); D-033 amended (backbone-balanced pooled row, per-backbone seed gate, task-clustered federated bootstrap, gain scale for ELI5) | RESOLVED 2026-12-18 (decided by the authors; irony/GSM8K slack open for day one) | — |
 | D-038 | Answer-format lines for the label, extractive-QA, FinQA and dialogue prompts; GSM8K's answer cap 512 (zero-shot answers ran past the cap or missed the metric's format) | RESOLVED 2026-12-19 (decided by the authors on VALIDATION measurements; all runs restart) | — |
 | D-039 | Whole-split windows for DBpedia / SQuAD v2, SQuAD v2 rows held by qa removed, middle truncation and label slack for all Study 2 tasks; frozen task embedding, SAPT joint reflection, ELI5 scaling, train-first charge | RESOLVED 2026-12-19 (decided by the authors; all runs restart) | — |
+| D-040 | Phase 2 / Phase 3 units retry after running out of GPU memory (180 s wait, up to 10 times; shared GPUs) | RESOLVED 2026-12-20 (approved by the authors; Gemma restarted in place) | — |

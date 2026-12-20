@@ -100,6 +100,45 @@ UTILITY_POLICIES = ("amaun", "amaun_train_first", "amaun_v0", "amaun_v2")
 GATE_POLICIES = ("amaun", "amaun_v0", "amaun_v2")
 PHASES = ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7")
 
+#: D-040: a unit with no side effects (Phase 2's grid, Phase 3's pairs) that runs out of GPU memory
+#: waits and runs again instead of failing in seconds.  The run host's cards are shared, and another
+#: user's job can take a card's free memory for a few minutes.  Module constants, not config keys, so
+#: a resumed run keeps its config hash.
+OOM_RETRY_ATTEMPTS = 10
+OOM_RETRY_WAIT_SECONDS = 180.0
+
+
+def is_cuda_oom(exc: BaseException) -> bool:
+    """True for PyTorch's out-of-memory error on any device, or a RuntimeError that reports it."""
+    if isinstance(exc, torch.OutOfMemoryError):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def compute_with_oom_retry(key: str, compute, device: str, *, attempts: int | None = None,
+                           wait: float | None = None, sleep=time.sleep) -> tuple[Any, int]:
+    """Run ``compute``; on running out of GPU memory, collect garbage, wait and run it again, up to
+    ``attempts`` more times.  Returns ``(result, retries)``.  Any other error, or the last
+    out-of-memory error, propagates unchanged.  The cache is not released between attempts: the
+    memory the run already holds stays its own."""
+    attempts = OOM_RETRY_ATTEMPTS if attempts is None else attempts
+    wait = OOM_RETRY_WAIT_SECONDS if wait is None else wait
+    retries = 0
+    while True:
+        try:
+            return compute(), retries
+        except Exception as exc:
+            if not is_cuda_oom(exc) or retries >= attempts:
+                raise
+            first_line = (str(exc).splitlines() or [""])[0][:200]
+        # Outside the except block, so the traceback (and the tensors its frames hold) is gone
+        # before garbage is collected.
+        retries += 1
+        log.warning("unit %s: out of GPU memory (%s); retry %d of %d in %.0f s",
+                    key, first_line, retries, attempts, wait)
+        cleanup(device)
+        sleep(wait)
+
 
 # --------------------------------------------------------------------------------------
 # Configuration
@@ -331,11 +370,17 @@ class FullStudy(DecisionStudy):
     def _elapsed(self) -> float:
         return self.clock.elapsed - self.ckpt.elapsed_before
 
-    def _unit(self, key: str, compute) -> Any:
-        """Return a finished unit's stored result, or compute, store and return it."""
+    def _unit(self, key: str, compute, *, retry_oom: bool = False) -> Any:
+        """Return a finished unit's stored result, or compute, store and return it.  ``retry_oom``
+        (D-040) is only for units with no side effects: a retry reruns ``compute`` from the start."""
         if self.ckpt.has_unit(key):
             return self.ckpt.unit(key)
-        result = compute()
+        if retry_oom:
+            result, retries = compute_with_oom_retry(key, compute, self.backbone.device)
+            if retries:
+                self.ckpt.state.setdefault("oom_retries", {})[key] = retries
+        else:
+            result = compute()
         self.ckpt.save_unit(key, result, elapsed=self._elapsed())
         return result
 
@@ -1029,7 +1074,8 @@ class FullStudy(DecisionStudy):
                 key = f"P2:{variant.name}:{new_id}->{old_id}"
                 try:
                     rows.setdefault(variant.name, []).append(self._unit(
-                        key, lambda v=variant, a=new_id, b=old_id: self._pair(v, a, b, f"sel-{v.name}", supervision=False)))
+                        key, lambda v=variant, a=new_id, b=old_id: self._pair(v, a, b, f"sel-{v.name}", supervision=False),
+                        retry_oom=True))
                 except Exception as exc:
                     self.failures.append({"phase": "P2", "unit": key, "error": f"{type(exc).__name__}: {exc}"})
                     log.exception("fusion grid unit %s failed", key)
@@ -1074,7 +1120,7 @@ class FullStudy(DecisionStudy):
             key = f"P3:{new_id}->{old_id}"
             try:
                 measurements.append(self._unit(key, lambda a=new_id, b=old_id: self._pair(
-                    self.selected, a, b, "sup", supervision=True)))
+                    self.selected, a, b, "sup", supervision=True), retry_oom=True))
             except Exception as exc:
                 self.failures.append({"phase": "P3", "unit": key, "error": f"{type(exc).__name__}: {exc}"})
                 log.exception("supervision pair %s failed", key)
